@@ -275,6 +275,26 @@ IR IR::fromAST(const Program& program) {
                 ir.addVariable(varName);
             }
 
+            // A unit annotation (`T1 = 298 [K]` or `"[K]"`) labels the variable on the left (display only).
+            // The first annotation wins; inferred units do not replace it.
+            if (eq.lhs->is<Variable>()) {
+                std::string annotation = eq.units;
+                if (annotation.empty()) {   // "[K]" read as the inline comment
+                    const std::string& c = eq.comment;
+                    const size_t open = c.find_first_not_of(" \t");
+                    const size_t close = c.find_last_not_of(" \t");
+                    if (open != std::string::npos && c[open] == '[' && c[close] == ']' && close > open + 1 &&
+                        c.find(']') == close)
+                        annotation = c.substr(open + 1, close - open - 1);
+                }
+                const size_t first = annotation.find_first_not_of(" \t");
+                if (first != std::string::npos) {
+                    annotation = annotation.substr(first, annotation.find_last_not_of(" \t") - first + 1);
+                    auto it = ir.variables_.find(eq.lhs->as<Variable>().flattenedName());
+                    if (it != ir.variables_.end() && it->second.units.empty()) it->second.units = annotation;
+                }
+            }
+
             // Handle string variable assignments (e.g., fluid$ = 'Water')
             if (eq.lhs->is<Variable>() && eq.rhs->is<StringLiteral>()) {
                 const auto& var = eq.lhs->as<Variable>();

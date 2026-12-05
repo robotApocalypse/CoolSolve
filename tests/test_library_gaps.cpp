@@ -20535,6 +20535,25 @@ TEST_CASE("CS-GAP-UNITSYSTEM: the unitSystem key of coolsolve.conf sets the defa
     CHECK_THAT(mixed["s"], WithinRel(plain["s"], 1e-12));
 }
 
+TEST_CASE("CS-GAP-UNIT-LABEL: a unit annotation labels the variable it sets", "[library-gaps][unitsystem]") {
+    const auto run = runModel("$UnitSystem SI Mass Deg kPa K kJ\nT1 = 298 [K]\nT2 = 298 \"[K]\"\nP1 = 1e5[Pa]\n"
+                              "Sig = 2*T1 \"[kJ/kmol-K]\"\nc = (T1+1) [m]\nx = 3 \"a comment\"\n"
+                              "duplicate i=1,2\n  a[i] = i\nend\nb = a[2]\nh = enthalpy(Water, T=T3, P=100)\nT3 = 300 [C]\n");
+    INFO(run.message);
+    REQUIRE(run.solveOk);
+    CHECK(run.units.at("T1") == "K");
+    CHECK(run.units.at("T2") == "K");
+    CHECK(run.units.at("P1") == "Pa");
+    CHECK(run.units.at("Sig") == "kJ/kmol-K");
+    CHECK(run.units.at("c") == "m");
+    CHECK(run.units.at("x").empty());   // a comment is not a unit
+    CHECK(run.units.at("b").empty());   // an index is not a unit
+    CHECK(run.units.at("h") == "kJ/kg");   // inferred
+    CHECK(run.units.at("T3") == "C");   // the annotation is kept over the inferred K (a label: no conversion)
+    CHECK_THAT(run["T1"], WithinAbs(298.0, 1e-12));
+    CHECK_THAT(run["c"], WithinAbs(299.0, 1e-12));
+}
+
 TEST_CASE("CS-GAP-UNITSYSTEM: what stays as before (negative tests)", "[library-gaps][unitsystem]") {
     // no directive: the default units, no warning
     CHECK(unitSystemWarningOf("x = 1\n") == "");

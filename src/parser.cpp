@@ -3759,6 +3759,18 @@ private:
             return nullptr;
         }
         
+        // `T1 = 298 [K]`: keep the trailing annotation (the expression parser drops it) as the equation's unit.
+        // Only after a number, `)`, `]` or a blank, so an index like `a[3]` is not taken.
+        if (units.empty() && !rhsStr.empty() && rhsStr.back() == ']') {
+            const size_t open = rhsStr.rfind('[');
+            if (open != std::string::npos && open > 0 && rhsStr.find(']', open) == rhsStr.size() - 1) {
+                const char before = rhsStr[open - 1];
+                if (std::isdigit(static_cast<unsigned char>(before)) || before == '.' || before == ')' ||
+                    before == ']' || before == ' ' || before == '\t')
+                    units = trim(rhsStr.substr(open + 1, rhsStr.size() - open - 2));
+            }
+        }
+
         auto stmt = std::make_shared<Statement>();
         if (op == ":=") {
             stmt->node = Assignment{lhs, rhs};

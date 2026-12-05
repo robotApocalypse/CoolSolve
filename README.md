@@ -611,7 +611,7 @@ h = enthalpy('Water', T=T_in, P=P)
 s = entropy('Water', T=T_in, P=P)
 ```
 
-CoolSolve parses these 4 equations, identifies the variable-equation structure, and evaluates the thermodynamic properties using CoolProp. Temperatures are written in **°C** in the model — CoolSolve's unit system is fixed (it cannot be changed through `coolsolve.conf`) and the conversion `°C → K` required by CoolProp's SI interface is performed automatically behind the scenes.
+CoolSolve parses these 4 equations, identifies the variable-equation structure, and evaluates the thermodynamic properties using CoolProp. Temperatures are written in **°C** in the model — the default unit system of CoolSolve (SI, °C, Pa, J) — and the conversion `°C → K` required by CoolProp's SI interface is performed automatically behind the scenes. A model selects other units with EES's `$UnitSystem` directive (`$UnitSystem SI Mass Deg kPa K kJ`), a folder with the `unitSystem` key of `coolsolve.conf` (see [Language Reference, `$UnitSystem`](docs/language_reference.md#unitsystem)).
 
 For the full language syntax, built-in functions, and CoolProp integration details, see the [Language Reference](docs/language_reference.md).
 

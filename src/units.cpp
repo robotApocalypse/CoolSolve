@@ -1,6 +1,8 @@
 #include "coolsolve/units.h"
 #include <algorithm>
 #include <array>
+#include <map>
+#include <sstream>
 #include <cctype>
 #include <stdexcept>
 #include <unordered_map>
@@ -390,6 +392,53 @@ std::string unitSettingReplacement(const std::string& setting, const UnitSystem&
     for (const char* p : {"pa", "kpa", "mpa", "bar", "psia", "atm"})
         if (s == p) return "pressures are read in " + units.pressure;
     return "energies are read in " + units.energy;   // J, kJ, Btu, kcal: the settings left
+}
+
+bool applyUnitSetting(const std::string& setting, UnitSystem& units) {
+    const std::string s = normalize(setting);
+    if (s == "si" || s == "mass" || s == "deg") return true;
+    if (s == "eng" || s == "molar" || s == "rad" || s == "btu" || s == "kcal") return false;
+    // canonical spellings, as UnitConverter expects them
+    static const std::map<std::string, std::string> temperatures = {{"c", "C"}, {"k", "K"}, {"f", "F"}, {"r", "R"}};
+    static const std::map<std::string, std::string> pressures = {
+        {"pa", "Pa"}, {"kpa", "kPa"}, {"bar", "bar"}, {"mpa", "MPa"}, {"atm", "atm"}, {"psia", "psia"}};
+    if (const auto t = temperatures.find(s); t != temperatures.end()) {
+        units.temperature = t->second;
+        return true;
+    }
+    if (const auto p = pressures.find(s); p != pressures.end()) {
+        units.pressure = p->second;
+        return true;
+    }
+    if (s == "j" || s == "kj") {
+        const std::string e = s == "j" ? "J" : "kJ";
+        units.energy = e;
+        units.specific_energy = e + "/kg";
+        units.specific_entropy = e + "/kg-K";
+        units.specific_heat = e + "/kg-K";
+        return true;
+    }
+    unitSettingActive(setting, units);   // throws for an unknown setting
+    return false;
+}
+
+void applyUnitSettings(const std::string& settings, UnitSystem& units, std::string* unsupported, std::string* unknown) {
+    std::string words = settings;
+    std::replace(words.begin(), words.end(), ',', ' ');
+    std::istringstream in(words);
+    for (std::string word; in >> word;) {
+        try {
+            if (applyUnitSetting(word, units)) continue;
+            if (unsupported)
+                *unsupported += (unsupported->empty() ? "" : ", ") + word + " (" + unitSettingReplacement(word, units) + ")";
+        } catch (const std::runtime_error&) {
+            if (unknown) *unknown += (unknown->empty() ? "'" : ", '") + word + "'";
+        }
+    }
+}
+
+std::string describeUnitSystem(const UnitSystem& units) {
+    return "SI Mass Deg " + units.pressure + " " + units.temperature + " " + units.energy;
 }
 
 double UnitConverter::toSI(double value, UnitType type, const std::string& unit) {

@@ -124,7 +124,7 @@ ModelRun runModel(const std::string& code,
         run.strings = res.stringVariables;
         for (const auto& br : res.blockResults) run.iterations += br.iterations;
         const auto check = checkSolution(runner.getIR(), res.variables, res.stringVariables,
-                                         options.coolpropConfig, 1e-3, &runner.getLookupTableStore());
+                                         runner.getSolverOptions().coolpropConfig, 1e-3, &runner.getLookupTableStore());
         run.verified = check.allSatisfied;
         for (const auto& d : check.diagnostics.items())
             if (d.severity == DiagnosticSeverity::Error) run.checkErrors.push_back(d.message);
@@ -20292,12 +20292,12 @@ h_C3H8_ref = ENTHALPY(C3H8,T=T_ref)
 }
 
 // ============================================================================
-// CS-GAP-UNITSYSTEM: a $UnitSystem directive that differs from CoolSolve's fixed units gives a warning
+// CS-GAP-UNITSYSTEM: $UnitSystem selects the temperature, pressure and energy units of the model
 // ============================================================================
 
 namespace {
 
-/// "line: message" of the P010 warnings ($UnitSystem different from CoolSolve's fixed units) of the diagnostics `items`.
+/// "line: message" of the P010 warnings (settings of $UnitSystem that CoolSolve does not support) of `items`.
 std::vector<std::string> unitSystemWarnings(const std::vector<Diagnostic>& items) {
     std::vector<std::string> out;
     for (const auto& d : items)
@@ -20309,10 +20309,11 @@ std::vector<std::string> unitSystemWarnings(const std::vector<Diagnostic>& items
     return out;
 }
 
-/// The warning for the directive `$UnitSystem <settings>` whose differences read `clauses`.
-std::string unitSystemMessage(const std::string& settings, const std::string& clauses) {
-    return "$UnitSystem " + settings + ": CoolSolve's units are fixed (SI, mass basis, degrees, Pa, \xC2\xB0" "C, J) and the "
-           "directive does not change them: " + clauses + ". Convert the model to SI-C-Pa-J (docs/ees_import.md \xC2\xA7" "6)";
+/// The warning for the directive `$UnitSystem <settings>` whose unsupported settings read `clauses`, the model
+/// being solved in `solvedIn`.
+std::string unitSystemMessage(const std::string& settings, const std::string& clauses, const std::string& solvedIn) {
+    return "$UnitSystem " + settings + ": " + clauses + ". The model is solved in " + solvedIn +
+           " (docs/language_reference.md, $UnitSystem)";
 }
 
 /// The only P010 warning of `code` ("line: message"), or "" when there is none (CHECKs that there are not several).
@@ -20324,164 +20325,225 @@ std::string unitSystemWarningOf(const std::string& code) {
 
 }  // namespace
 
-TEST_CASE("CS-GAP-UNITSYSTEM: the register reproducer ($UnitSystem SI Mass Deg kPa C kJ) warns at the directive line",
+TEST_CASE("CS-GAP-UNITSYSTEM: the register reproducer ($UnitSystem SI Mass Deg kPa C kJ) is solved in kPa and kJ",
           "[library-gaps][unitsystem]") {
-    // was: SUCCESS with no warning on the directive; P = 100 was read in Pa (EES with kPa: 100 kPa)
-    const std::string code = "$UnitSystem SI Mass Deg kPa C kJ\nP = 100\nh = enthalpy(Water, T=25, P=P)\n";
+    // was: P = 100 read in Pa with a warning; EES reads it in kPa
+    const std::string code = "$UnitSystem SI Mass Deg kPa C kJ\nP = 100\nh = enthalpy(Water, T=25, P=P)\n"
+                             "s = entropy(Water, T=25, P=P)\ncp = cp(Water, T=25, P=P)\n";
     const auto parsed = parseFull(code);
     CHECK(parsed.errors.empty());
-    CHECK(parsed.equationCount == 2);
-    CHECK(unitSystemWarnings(parsed.diagnostics.items()) ==
-          std::vector<std::string>{"1: " + unitSystemMessage("SI Mass Deg kPa C kJ",
-              "this model asks for kPa (pressures are read in Pa), kJ (energies are read in J)")});
+    CHECK(unitSystemWarnings(parsed.diagnostics.items()).empty());
+    CHECK(parsed.unitSystemDirective);
+    CHECK(parsed.unitSystem.pressure == "kPa");
+    CHECK(parsed.unitSystem.specific_energy == "kJ/kg");
 
     auto run = runModel(code);
     INFO(run.message);
-    REQUIRE(run.parseOk);
-    REQUIRE(run.solveOk);   // the warning is not an error: the model solves, in Pa and J
+    REQUIRE(run.solveOk);
     CHECK(run.verified);
-    CHECK(anyContains(run.warnings, "this model asks for kPa (pressures are read in Pa), kJ (energies are read in J)"));
-    CHECK_THAT(run["h"], WithinRel(CoolProp::PropsSI("H", "T", 298.15, "P", 100.0, "Water"), 1e-9));   // 100 Pa, not 100 kPa
+    CHECK_THAT(run["h"], WithinRel(CoolProp::PropsSI("H", "T", 298.15, "P", 1e5, "Water") / 1000, 1e-9));   // kJ/kg at 100 kPa
+    CHECK_THAT(run["s"], WithinRel(CoolProp::PropsSI("S", "T", 298.15, "P", 1e5, "Water") / 1000, 1e-9));   // kJ/kg-K
+    CHECK_THAT(run["cp"], WithinRel(CoolProp::PropsSI("C", "T", 298.15, "P", 1e5, "Water") / 1000, 1e-9));
+    CHECK(run.units.at("h") == "kJ/kg");
+    CHECK(run.units.at("P") == "kPa");
 }
 
-TEST_CASE("CS-GAP-UNITSYSTEM: each setting that differs is named, with what CoolSolve uses instead",
-          "[library-gaps][unitsystem]") {
-    CHECK(unitSystemWarningOf("$UnitSystem Eng Mass Deg F psia Btu\nx = 1\n") ==
-          "1: " + unitSystemMessage("Eng Mass Deg F psia Btu",
-              "this model asks for Eng (CoolSolve works in SI), F (temperatures are read in \xC2\xB0" "C), "
-              "psia (pressures are read in Pa), Btu (energies are read in J)"));
-    CHECK(unitSystemWarningOf("$UnitSystem SI Molar Deg Pa C J\nx = 1\n") ==
-          "1: " + unitSystemMessage("SI Molar Deg Pa C J", "this model asks for Molar (CoolSolve works on a mass basis)"));
-    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Rad Pa C J\nx = 1\n") ==
-          "1: " + unitSystemMessage("SI Mass Rad Pa C J", "this model asks for Rad (angles are read in degrees)"));
-    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg Pa K J\nx = 1\n") ==
-          "1: " + unitSystemMessage("SI Mass Deg Pa K J", "this model asks for K (temperatures are read in \xC2\xB0" "C)"));
-    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg Pa R J\nx = 1\n") ==
-          "1: " + unitSystemMessage("SI Mass Deg Pa R J", "this model asks for R (temperatures are read in \xC2\xB0" "C)"));
-    for (const std::string pressure : {"kPa", "MPa", "bar", "psia", "atm"})
-        CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg " + pressure + " C J\nx = 1\n") ==
-              "1: " + unitSystemMessage("SI Mass Deg " + pressure + " C J",
-                  "this model asks for " + pressure + " (pressures are read in Pa)"));
-    for (const std::string energy : {"kJ", "Btu", "kcal"})
-        CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg Pa C " + energy + "\nx = 1\n") ==
-              "1: " + unitSystemMessage("SI Mass Deg Pa C " + energy,
-                  "this model asks for " + energy + " (energies are read in J)"));
+TEST_CASE("CS-GAP-UNITSYSTEM: temperatures in K, F and R", "[library-gaps][unitsystem]") {
+    // the case of the user report: 1510 K written as such, not as 1510-273.15
+    const auto k = runModel("$UnitSystem SI Mass Deg Pa K J\nS1 = entropy(Water, T=1510, P=101325)\n"
+                            "T2 = temperature(Water, P=101325, h=enthalpy(Water, T=400, P=101325))\n");
+    INFO(k.message);
+    REQUIRE(k.solveOk);
+    CHECK(k.verified);
+    CHECK_THAT(k["S1"], WithinRel(CoolProp::PropsSI("S", "T", 1510.0, "P", 101325.0, "Water"), 1e-9));
+    CHECK_THAT(k["T2"], WithinRel(400.0, 1e-9));   // an output temperature is in K too
+    const auto c = runModel("S1 = entropy(Water, T=1510-273.15, P=101325)\n");
+    REQUIRE(c.solveOk);
+    CHECK_THAT(k["S1"], WithinRel(c["S1"], 1e-12));   // the same state as the default units
+
+    const auto f = runModel("$UnitSystem SI Mass Deg Pa F J\nh = enthalpy(Water, T=212, P=1E5)\n");
+    REQUIRE(f.solveOk);
+    CHECK_THAT(f["h"], WithinRel(CoolProp::PropsSI("H", "T", 373.15, "P", 1e5, "Water"), 1e-9));
+    const auto r = runModel("$UnitSystem SI Mass Deg Pa R J\nh = enthalpy(Water, T=671.67, P=1E5)\n");
+    REQUIRE(r.solveOk);
+    CHECK_THAT(r["h"], WithinRel(CoolProp::PropsSI("H", "T", 373.15, "P", 1e5, "Water"), 1e-9));
+
+    // an ideal gas follows the unit system as a real fluid does
+    const auto igK = runModel("$UnitSystem SI Mass Deg Pa K J\ns = entropy(H2O, T=1510, P=101325)\n");
+    const auto igC = runModel("s = entropy(H2O, T=1236.85, P=101325)\n");
+    REQUIRE(igK.solveOk);
+    REQUIRE(igC.solveOk);
+    CHECK_THAT(igK["s"], WithinRel(igC["s"], 1e-12));
 }
 
-TEST_CASE("CS-GAP-UNITSYSTEM: the directive that matches CoolSolve's units gives no warning",
-          "[library-gaps][unitsystem]") {
-    // the form of the one library model with the directive (ball_valve_authority), then every spelling
-    for (const std::string directive : {"$UnitSystem SI MASS DEG PA C J", "$UnitSystem SI Mass Deg Pa C J",
-                                        "$unitsystem si mass deg pa c j", "$UNITSYSTEM SI MASS DEG PA C J",
-                                        "  $UnitSystem  SI   Mass  Deg  Pa  C  J  ", "$UnitSystem SI Mass Deg Pa C J \"SI-C-Pa-J\"",
-                                        "$UnitSystem SI Mass Deg Pa C J {as EES}", "$UnitSystem SI Mass Deg Pa C J // as EES",
-                                        "$UnitSystem SI", "$UnitSystem Pa", "$UnitSystem", "$UnitSystem SI,Mass,Deg,Pa,C,J"}) {
-        INFO(directive);
-        const std::string code = directive + "\nP = 1E5\nh = enthalpy(Water, T=25, P=P)\n";
-        CHECK(unitSystemWarningOf(code) == "");
-        auto run = runModel(code);
+TEST_CASE("CS-GAP-UNITSYSTEM: every pressure unit", "[library-gaps][unitsystem]") {
+    const std::vector<std::pair<std::string, double>> pressures = {
+        {"Pa", 1e5}, {"kPa", 100.0}, {"bar", 1.0}, {"MPa", 0.1}, {"atm", 1e5 / 101325.0}, {"psia", 1e5 / 6894.75729}};
+    const double expected = CoolProp::PropsSI("H", "T", 298.15, "P", 1e5, "Water");
+    for (const auto& [unit, value] : pressures) {
+        INFO(unit);
+        std::ostringstream code;
+        code << std::setprecision(17) << "$UnitSystem SI Mass Deg " << unit << " C J\nh = enthalpy(Water, T=25, P=" << value
+             << ")\nP_out = p_sat(Water, T=100)\n";
+        const auto run = runModel(code.str());
         REQUIRE(run.solveOk);
-        for (const auto& w : run.warnings) CHECK(w.find("$UnitSystem") == std::string::npos);
-        CHECK_THAT(run["h"], WithinRel(CoolProp::PropsSI("H", "T", 298.15, "P", 1e5, "Water"), 1e-9));
+        CHECK(run.verified);
+        CHECK_THAT(run["h"], WithinRel(expected, 1e-9));
+        // an output pressure is in the unit of the model: p_sat(100 C) in Pa, scaled as the input
+        CHECK_THAT(run["P_out"], WithinRel(CoolProp::PropsSI("P", "T", 373.15, "Q", 0.0, "Water") * value / 1e5, 1e-6));
     }
 }
 
-TEST_CASE("CS-GAP-UNITSYSTEM: the keywords are case-insensitive and shown as the model spells them",
+TEST_CASE("CS-GAP-UNITSYSTEM: the solver guesses unknown temperatures and pressures in the units of the model",
           "[library-gaps][unitsystem]") {
-    const std::string clauses = "this model asks for KPA (pressures are read in Pa), kj (energies are read in J)";
-    CHECK(unitSystemWarningOf("$UNITSYSTEM SI MASS DEG KPA C kj\nx = 1\n") == "1: " + unitSystemMessage("SI MASS DEG KPA C kj", clauses));
-    CHECK(unitSystemWarningOf("$unitsystem si mass deg KPA c kj\nx = 1\n") == "1: " + unitSystemMessage("si mass deg KPA c kj", clauses));
-    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg KPA C kj\nx = 1\n") == "1: " + unitSystemMessage("SI Mass Deg KPA C kj", clauses));
-}
-
-TEST_CASE("CS-GAP-UNITSYSTEM: an unknown setting is reported in the same warning", "[library-gaps][unitsystem]") {
-    const std::string unknown = "'furlong' is not a unit setting CoolSolve knows";
-    // alone: the directive is otherwise the matching one, the warning is still given
-    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg Pa C J furlong\nx = 1\n") ==
-          "1: " + unitSystemMessage("SI Mass Deg Pa C J furlong", unknown));
-    // with a setting that differs: one warning with both
-    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg kPa C kJ furlong\nx = 1\n") ==
-          "1: " + unitSystemMessage("SI Mass Deg kPa C kJ furlong",
-              "this model asks for kPa (pressures are read in Pa), kJ (energies are read in J); " + unknown));
-    // an unknown setting is not an error: the model parses and solves
-    auto run = runModel("$UnitSystem SI Mass Deg Pa C furlong\nx = 2\n");
-    REQUIRE(run.parseOk);
+    // T is found from h: its first guess comes from the inference, which must be in K, not 20 (C)
+    const auto run = runModel("$UnitSystem SI Mass Deg kPa K kJ\nP = 500\nh = 300\nh = enthalpy(Water, T=T, P=P)\n");
+    INFO(run.message);
     REQUIRE(run.solveOk);
-    CHECK_THAT(run["x"], WithinAbs(2.0, 1e-12));
-    CHECK(anyContains(run.warnings, unknown));
+    CHECK(run.verified);
+    CHECK_THAT(run["T"], WithinRel(CoolProp::PropsSI("T", "H", 3e5, "P", 5e5, "Water"), 1e-8));
+    CHECK(run.units.at("T") == "K");
 }
 
-TEST_CASE("CS-GAP-UNITSYSTEM: one warning per $UnitSystem line that differs, at its line", "[library-gaps][unitsystem]") {
-    const auto warnings = unitSystemWarnings(parseFull(
-        "$UnitSystem SI Mass Deg kPa C kJ\nx = 1\n$UnitSystem SI Mass Deg Pa C J\ny = 2\n$UnitSystem Eng Mass Deg Pa C J\n")
-        .diagnostics.items());
-    REQUIRE(warnings.size() == 2);
-    CHECK(warnings[0].rfind("1: $UnitSystem SI Mass Deg kPa C kJ: ", 0) == 0);
-    CHECK(warnings[1].rfind("5: $UnitSystem Eng Mass Deg Pa C J: ", 0) == 0);
-    // not at the top of the file
-    CHECK(unitSystemWarningOf("x = 1\n\"a comment\"\n  $UnitSystem SI Mass Deg Pa K J\ny = x + 1\n") ==
-          "3: " + unitSystemMessage("SI Mass Deg Pa K J", "this model asks for K (temperatures are read in \xC2\xB0" "C)"));
+TEST_CASE("CS-GAP-UNITSYSTEM: R# and Po# follow the unit system", "[library-gaps][unitsystem]") {
+    const auto kj = runModel("$UnitSystem SI Mass Deg kPa C kJ\nR = R#\nP0 = Po#\nT0 = To#\n");
+    REQUIRE(kj.solveOk);
+    CHECK_THAT(kj["R"], WithinRel(8.314462618, 1e-12));   // kJ/kmol-K
+    CHECK_THAT(kj["P0"], WithinRel(101.325, 1e-12));      // kPa
+    CHECK_THAT(kj["T0"], WithinRel(298.15, 1e-12));       // To# does not depend on the unit system
+    const auto plain = runModel("R = R#\nP0 = Po#\n");
+    REQUIRE(plain.solveOk);
+    CHECK_THAT(plain["R"], WithinRel(8314.462618, 1e-12));
+    CHECK_THAT(plain["P0"], WithinRel(101325.0, 1e-12));
+    // in a FUNCTION too (the constants are not IR variables there)
+    const auto fn = runModel("$UnitSystem SI Mass Deg bar C kJ\nFUNCTION f(x)\n  f = x*R#*Po#\nEND\ny = f(1)\n");
+    REQUIRE(fn.solveOk);
+    CHECK_THAT(fn["y"], WithinRel(8.314462618 * 1.01325, 1e-12));
+    // and in a $CONSTANT
+    const auto cst = runModel("$UnitSystem SI Mass Deg kPa C kJ\n$CONSTANT Rc# = R#/2\ny = Rc#\n");
+    REQUIRE(cst.solveOk);
+    CHECK_THAT(cst["y"], WithinRel(8.314462618 / 2, 1e-12));
 }
 
-TEST_CASE("CS-GAP-UNITSYSTEM: a directive that is commented out or in a removed $IF branch gives no warning",
-          "[library-gaps][unitsystem]") {
-    CHECK(unitSystemWarningOf("{$UnitSystem SI Mass Deg kPa C kJ}\nx = 1\n") == "");
-    CHECK(unitSystemWarningOf("\"$UnitSystem SI Mass Deg kPa C kJ\"\nx = 1\n") == "");
-    CHECK(unitSystemWarningOf("// $UnitSystem SI Mass Deg kPa C kJ\nx = 1\n") == "");
-    CHECK(unitSystemWarningOf("$IF UNITSYSTEM('kPa')\n$UnitSystem SI Mass Deg kPa C kJ\n$ENDIF\nx = 1\n") == "");
-    CHECK(unitSystemWarningOf("$IFNOT UNITSYSTEM('Pa')\n$UnitSystem SI Mass Deg kPa C kJ\n$ENDIF\nx = 1\n") == "");
-    // the selected branch is read: the line is that of the file
-    CHECK(unitSystemWarningOf("$IF UNITSYSTEM('Pa')\nx = 1\n$ELSE\n$UnitSystem SI Mass Deg kPa C kJ\n$ENDIF\n") == "");
-    CHECK(unitSystemWarningOf("$IFNOT UNITSYSTEM('Pa')\nx = 1\n$ELSE\n$UnitSystem SI Mass Deg kPa C kJ\n$ENDIF\n").rfind("4: ", 0) == 0);
-}
-
-TEST_CASE("CS-GAP-UNITSYSTEM: the directive does not change the results, UNITSYSTEM() reports the fixed units",
-          "[library-gaps][unitsystem]") {
+TEST_CASE("CS-GAP-UNITSYSTEM: UNITSYSTEM() and $IF UNITSYSTEM follow the directive", "[library-gaps][unitsystem]") {
     const std::string body = R"(
-P = 100
-T = 25
-h = enthalpy(Water, T=T, P=P)
-s = entropy(Water, T=T, P=P)
-rho = density(Water, T=T, P=P)
 u_Pa = unitsystem('Pa')
 u_kPa = unitsystem('kPa')
 u_C = unitsystem('C')
 u_K = unitsystem('K')
 u_J = unitsystem('J')
 u_kJ = unitsystem('kJ')
-u_Deg = unitsystem('Deg')
-u_Rad = unitsystem('Rad')
+u_Mass = unitsystem('Mass')
+u_Molar = unitsystem('Molar')
 )";
-    const auto plain = runModel(body);
-    REQUIRE(plain.solveOk);
-    for (const std::string directive : {"$UnitSystem SI Mass Deg kPa C kJ", "$UnitSystem Eng Molar Rad psia F Btu",
-                                        "$UnitSystem SI Mass Deg Pa K J"}) {
-        INFO(directive);
-        const auto run = runModel(directive + "\n" + body);
-        REQUIRE(run.solveOk);
-        CHECK(run.vars == plain.vars);   // identical: the directive is ignored
-        CHECK(run["u_Pa"] == 1.0);
-        CHECK(run["u_kPa"] == 0.0);   // whatever the directive says
-        CHECK(run["u_C"] == 1.0);
-        CHECK(run["u_K"] == 0.0);
-        CHECK(run["u_J"] == 1.0);
-        CHECK(run["u_kJ"] == 0.0);
-        CHECK(run["u_Deg"] == 1.0);
-        CHECK(run["u_Rad"] == 0.0);
-        CHECK(anyContains(run.warnings, "CoolSolve's units are fixed"));
-    }
-    // $IF UNITSYSTEM('kPa') is false after a kPa directive too: the branch that is selected is the one of the fixed units
-    const auto branch = runModel("$UnitSystem SI Mass Deg kPa C kJ\n$IF UNITSYSTEM('kPa')\nP = 100\n$ELSE\nP = 1E5\n$ENDIF\n");
+    const auto run = runModel("$UnitSystem SI Mass Deg kPa K kJ\n" + body);
+    REQUIRE(run.solveOk);
+    CHECK(run["u_Pa"] == 0.0);   CHECK(run["u_kPa"] == 1.0);
+    CHECK(run["u_C"] == 0.0);    CHECK(run["u_K"] == 1.0);
+    CHECK(run["u_J"] == 0.0);    CHECK(run["u_kJ"] == 1.0);
+    CHECK(run["u_Mass"] == 1.0); CHECK(run["u_Molar"] == 0.0);
+    // the branch of the units in use is selected, below the directive
+    const auto branch = runModel("$UnitSystem SI Mass Deg kPa C kJ\n$IF UNITSYSTEM('kPa')\nP = 100\n$ELSE\nP = 1E5\n$ENDIF\n"
+                                 "h = enthalpy(Water, T=25, P=P)\n");
     REQUIRE(branch.solveOk);
-    CHECK_THAT(branch["P"], WithinAbs(1e5, 1e-9));
+    CHECK_THAT(branch["P"], WithinAbs(100.0, 1e-12));
+    CHECK_THAT(branch["h"], WithinRel(CoolProp::PropsSI("H", "T", 298.15, "P", 1e5, "Water") / 1000, 1e-9));
+    // the guard of the ULiege combustion library fires in K
+    const auto guard = runModel("$UnitSystem SI Mass Deg Pa K J\nFUNCTION g(x)\n"
+                                "  IF (unitsystem('K')=1)  THEN CALL error('Please, set C for temperature units!')\n"
+                                "  g = 2*x\nEND\na = g(3)\n");
+    CHECK_FALSE(guard.solveOk);
+    CHECK(guard.message.find("Please, set C for temperature units!") != std::string::npos);
+}
+
+TEST_CASE("CS-GAP-UNITSYSTEM: the settings CoolSolve does not support are named in a warning",
+          "[library-gaps][unitsystem]") {
+    CHECK(unitSystemWarningOf("$UnitSystem SI Molar Deg Pa C J\nx = 1\n") ==
+          "1: " + unitSystemMessage("SI Molar Deg Pa C J", "CoolSolve does not support Molar (CoolSolve works on a mass basis)",
+                                    "SI Mass Deg Pa C J"));
+    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Rad Pa C J\nx = 1\n") ==
+          "1: " + unitSystemMessage("SI Mass Rad Pa C J", "CoolSolve does not support Rad (angles are read in degrees)",
+                                    "SI Mass Deg Pa C J"));
+    // Eng: the temperature and pressure settings are applied, Eng and Btu are not
+    CHECK(unitSystemWarningOf("$UnitSystem Eng Mass Deg F psia Btu\nx = 1\n") ==
+          "1: " + unitSystemMessage("Eng Mass Deg F psia Btu",
+                                    "CoolSolve does not support Eng (CoolSolve works in SI), Btu (energies are read in J)",
+                                    "SI Mass Deg psia F J"));
+    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg kPa C kcal\nx = 1\n") ==
+          "1: " + unitSystemMessage("SI Mass Deg kPa C kcal", "CoolSolve does not support kcal (energies are read in J)",
+                                    "SI Mass Deg kPa C J"));
+    // an unknown word
+    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg kPa C kJ furlong\nx = 1\n") ==
+          "1: " + unitSystemMessage("SI Mass Deg kPa C kJ furlong", "'furlong' is not a unit setting CoolSolve knows",
+                                    "SI Mass Deg kPa C kJ"));
+    // a warning is not an error: the model is solved in the units that are supported
+    auto run = runModel("$UnitSystem SI Molar Deg kPa C kJ\nh = enthalpy(Water, T=25, P=100)\n");
+    REQUIRE(run.solveOk);
+    CHECK(anyContains(run.warnings, "CoolSolve does not support Molar"));
+    CHECK_THAT(run["h"], WithinRel(CoolProp::PropsSI("H", "T", 298.15, "P", 1e5, "Water") / 1000, 1e-9));
+}
+
+TEST_CASE("CS-GAP-UNITSYSTEM: the directive of CoolSolve's default units changes nothing", "[library-gaps][unitsystem]") {
+    for (const std::string directive : {"$UnitSystem SI MASS DEG PA C J", "$unitsystem si mass deg pa c j",
+                                        "  $UnitSystem  SI   Mass  Deg  Pa  C  J  ", "$UnitSystem SI Mass Deg Pa C J {as EES}",
+                                        "$UnitSystem SI", "$UnitSystem", "$UnitSystem SI,Mass,Deg,Pa,C,J"}) {
+        INFO(directive);
+        const std::string code = directive + "\nP = 1E5\nh = enthalpy(Water, T=25, P=P)\n";
+        CHECK(unitSystemWarningOf(code) == "");
+        auto run = runModel(code);
+        REQUIRE(run.solveOk);
+        CHECK_THAT(run["h"], WithinRel(CoolProp::PropsSI("H", "T", 298.15, "P", 1e5, "Water"), 1e-9));
+    }
+}
+
+TEST_CASE("CS-GAP-UNITSYSTEM: a directive that is commented out or in a removed $IF branch is not applied",
+          "[library-gaps][unitsystem]") {
+    for (const std::string code : {"{$UnitSystem SI Mass Deg kPa C kJ}\n", "\"$UnitSystem SI Mass Deg kPa C kJ\"\n",
+                                   "// $UnitSystem SI Mass Deg kPa C kJ\n",
+                                   "$IF UNITSYSTEM('kPa')\n$UnitSystem SI Mass Deg kPa C kJ\n$ENDIF\n"}) {
+        INFO(code);
+        const auto parsed = parseFull(code + "x = 1\n");
+        CHECK_FALSE(parsed.unitSystemDirective);
+        CHECK(parsed.unitSystem.pressure == "Pa");
+    }
+    const auto parsed = parseFull("$IFNOT UNITSYSTEM('kPa')\n$UnitSystem SI Mass Deg kPa C kJ\n$ENDIF\nx = 1\n");
+    CHECK(parsed.unitSystem.pressure == "kPa");   // the kept branch is read
+}
+
+TEST_CASE("CS-GAP-UNITSYSTEM: the unitSystem key of coolsolve.conf sets the default units", "[library-gaps][unitsystem]") {
+    const fs::path confFile = fs::temp_directory_path() / "coolsolve_test_unitsystem.conf";
+    {
+        std::ofstream f(confFile);
+        f << "# units of the folder\nunitSystem = K kPa kJ\n";
+    }
+    SolverOptions conf;
+    REQUIRE(loadSolverOptionsFromFile(confFile.string(), conf));
+    fs::remove(confFile);
+    CHECK(conf.coolpropConfig.units.temperature == "K");
+    CHECK(conf.coolpropConfig.units.pressure == "kPa");
+    CHECK(conf.coolpropConfig.units.specific_entropy == "kJ/kg-K");
+    auto withConf = [&](SolverOptions& o) { o.coolpropConfig.units = conf.coolpropConfig.units; };
+    // a model without directive is in the units of the configuration
+    const auto plain = runModel("s = entropy(Water, T=1510, P=101.325)\n", {}, "", withConf);
+    INFO(plain.message);
+    REQUIRE(plain.solveOk);
+    CHECK(plain.verified);
+    CHECK_THAT(plain["s"], WithinRel(CoolProp::PropsSI("S", "T", 1510.0, "P", 101325.0, "Water") / 1000, 1e-9));
+    // the directive of a model is applied on top of it: here only the pressure changes
+    const auto mixed = runModel("$UnitSystem bar\ns = entropy(Water, T=1510, P=1.01325)\n", {}, "", withConf);
+    REQUIRE(mixed.solveOk);
+    CHECK_THAT(mixed["s"], WithinRel(plain["s"], 1e-12));
 }
 
 TEST_CASE("CS-GAP-UNITSYSTEM: what stays as before (negative tests)", "[library-gaps][unitsystem]") {
-    // no directive, no warning, and the usual P002 for an unknown directive is not replaced by this one
+    // no directive: the default units, no warning
     CHECK(unitSystemWarningOf("x = 1\n") == "");
+    CHECK_FALSE(parseFull("x = 1\n").unitSystemDirective);
     {
+        // a misspelled directive is the usual P002 and changes nothing
         const auto parsed = parseFull("$UnitSystems SI Mass Deg kPa C kJ\nx = 1\n");
         CHECK(unitSystemWarnings(parsed.diagnostics.items()).empty());
+        CHECK(parsed.unitSystem.pressure == "Pa");
         bool unknownDirective = false;
         for (const auto& d : parsed.diagnostics.items())
             if (d.code == "P002") unknownDirective = true;
@@ -20491,7 +20553,6 @@ TEST_CASE("CS-GAP-UNITSYSTEM: what stays as before (negative tests)", "[library-
     auto run = runModel("$UnitSystem SI Mass Deg kPa C kJ\na = unitsystem('furlong')\n");
     CHECK_FALSE(run.solveOk);
     CHECK(anyContains({run.message}, "UNITSYSTEM: unknown unit setting 'furlong'"));
-    // a model that is wrong for another reason keeps its error, the warning is only a warning
     auto bad = runModel("$UnitSystem SI Mass Deg kPa C kJ\nx = \n");
     CHECK_FALSE(bad.parseOk);
 }

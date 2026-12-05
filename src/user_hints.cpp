@@ -369,7 +369,7 @@ void warnLiBrSolutionCaloric(DiagnosticCollector* diag) {
 }
 
 std::string coolPropUnitsReminder(const UnitSystem& units) {
-    return " (CoolSolve default units: T in " + units.temperature +
+    return " (units of the model: T in " + units.temperature +
            ", P in " + units.pressure +
            ", H in " + units.specific_energy +
            ", S in " + units.specific_entropy + ")";

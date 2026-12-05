@@ -1,12 +1,17 @@
 #pragma once
 #include "coolsolve/ir.h"
+#include "coolsolve/units.h"
 #include <optional>
 #include <string>
 
 namespace coolsolve {
 
-// Infers variable properties (fluid, type) from usage in thermodynamic function calls
-void inferVariables(IR& ir);
+// Infers variable properties (fluid, type) from usage in thermodynamic function calls.
+// `units`: the model's units, given to the inferred variables and their guesses.
+void inferVariables(IR& ir, const UnitSystem& units = UnitSystem{});
+
+// Sets the main program's built-in constants (R#, Po#, ...) in `units`. Called by inferVariables.
+void setConstantValues(IR& ir, const UnitSystem& units);
 
 // Calculates and sets initial values for variables without guesses
 // Uses inferred properties to calculate values at T=25C, x=0

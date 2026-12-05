@@ -1,5 +1,7 @@
 #pragma once
 
+#include "coolsolve/units.h"
+
 #include "ast.h"
 #include "diagnostic.h"
 #include "include_resolver.h"
@@ -58,6 +60,9 @@ struct ParseResult {
     DiagnosticCollector diagnostics;
     std::vector<ConditionalDirectiveInfo> conditionalDirectives;  ///< Every `$IF`/`$IFNOT`, in file order.
     std::vector<IncludeInfo> includes;   ///< Every file read by `$INCLUDE`, each before the files it includes.
+    /// The model's units: the defaults (setDefaultUnits) with its `$UnitSystem` directive applied.
+    UnitSystem unitSystem;
+    bool unitSystemDirective = false;    ///< The model has a `$UnitSystem` directive.
     
     // Statistics
     int totalLines = 0;
@@ -86,6 +91,9 @@ public:
      * folder of the file and in the embedded library, and parse() in the embedded library only.
      */
     void setIncludeResolver(std::shared_ptr<const IncludeResolver> resolver);
+
+    /// The units a `$UnitSystem` directive starts from, and those of a model without one (default SI Mass Deg Pa C J).
+    void setDefaultUnits(const UnitSystem& units);
     
     // Get the last error message for debugging
     std::string getLastError() const;

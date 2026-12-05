@@ -4,12 +4,15 @@ This page describes the CoolSolve language — an EES-compatible subset with
 thermodynamic property functions backed by CoolProp. Only features that are
 currently implemented and covered by tests are documented here.
 
-> **⚠ Unit system (fixed).** In its current state, **the unit system of
-> CoolSolve cannot be changed.** Temperature is always in **°C**, pressure in
-> **Pa**, energy in **J**, etc. (see `include/coolsolve/units.h`). CoolProp
-> works internally in SI (K), so values are converted `°C → K` on the way in
-> and `K → °C` on the way out — this is transparent to the model. **Never use
-> Kelvin values for `T=...` arguments** or you will be ~273 °C off.
+> **Unit system.** By default temperature is in **°C**, pressure in **Pa** and
+> energy in **J** (SI, mass basis, degrees; see `include/coolsolve/units.h`).
+> A model selects other units with the
+> [`$UnitSystem`](#unitsystem) directive, as in EES (`$UnitSystem SI Mass Deg
+> kPa K kJ`), and a folder with the `unitSystem` key of `coolsolve.conf`.
+> CoolProp works internally in SI (K, Pa, J/kg), so values are converted on
+> the way in and out — this is transparent to the model. With the default
+> units, **never use Kelvin values for `T=...` arguments** or you will be
+> ~273 °C off.
 
 ---
 
@@ -112,8 +115,8 @@ T_1 = 25  "[°C]"
 ```
 
 The annotation is purely informational — it is **not** used to convert the
-value. The unit system is fixed (temperature in °C, pressure in Pa, energy in
-J, …); see the warning at the top of this page.
+value. Values are read in the unit system of the model (°C, Pa, J by default,
+or those of [`$UnitSystem`](#unitsystem)).
 
 A **numeric literal**, a **parenthesised group**, a **function call** or an
 **array element** inside an expression, a function call or the value of a named
@@ -198,35 +201,52 @@ Parser-level directives begin with `$` and span a single line:
 
 #### `$UnitSystem`
 
-CoolSolve's units are fixed: **SI, mass basis, degrees, Pa, °C, J**, whatever the
-directive says. A model written for another setting (kPa, bar, MPa, kJ, K, molar, radians,
-English units) would therefore be read in the fixed units, with wrong results and no other
-sign, so the parser warns (`P010`, at the line of the directive) when the settings of a
-`$UnitSystem` directive differ from them, and names what CoolSolve uses instead:
+The directive sets the units of the model, as in EES. Temperature, pressure and energy can be
+chosen; the other units stay SI on a mass basis:
 
 ```ees
-$UnitSystem SI Mass Deg kPa C kJ
-P = 100                          "read as 100 Pa"
+$UnitSystem SI Mass Deg kPa K kJ
+P = 100                                  "100 kPa"
+s = entropy(Water, T=1510, P=101.325)    "T in K, s in kJ/kg-K"
 ```
 
+| Setting     | Values CoolSolve supports                     | Default |
+|:------------|:----------------------------------------------|:--------|
+| temperature | `C`, `K`, `F`, `R`                            | `C`     |
+| pressure    | `Pa`, `kPa`, `bar`, `MPa`, `atm`, `psia`      | `Pa`    |
+| energy      | `J`, `kJ` (specific energy J/kg or kJ/kg, specific entropy and heat J/kg-K or kJ/kg-K) | `J` |
+| system, basis, angles | `SI`, `Mass`, `Deg` (always in use) | |
+
+- Every argument and result of the property functions (`T=`, `P=`, `h=`, `s=`, …), the guesses that
+  CoolSolve makes for the unknown properties, the procedures of the property library (`CALL NASA`,
+  `CALL CHEM_EQUIL`, `CALL NH3H2O`, `CALL psychprops`, …), `UNITSYSTEM('XX')` and `$IF UNITSYSTEM('XX')`
+  follow the directive. So do the constants `R#` (J/kmol-K or kJ/kmol-K) and `Po#` (in the pressure
+  unit); `To#` stays 298.15 K.
+- The settings are those of the `UNITSYSTEM()` function, in any case, separated by blanks or commas.
+  A setting that is left out keeps its default (that of the `unitSystem` key of `coolsolve.conf`, else
+  °C, Pa, J): `$UnitSystem kPa` changes only the pressure. When several directives are read, each
+  applies its settings on top of the earlier ones.
+- `Eng`, `Molar`, `Rad`, `Btu` and `kcal` are not supported. The parser warns (`P010`, at the line
+  of the directive), names them with what CoolSolve does instead, and the model is solved in the
+  units it supports:
+
 ```
-warning (line 1): $UnitSystem SI Mass Deg kPa C kJ: CoolSolve's units are fixed (SI, mass basis,
-degrees, Pa, °C, J) and the directive does not change them: this model asks for kPa (pressures
-are read in Pa), kJ (energies are read in J). Convert the model to SI-C-Pa-J (docs/ees_import.md §6)
+warning (line 1): $UnitSystem SI Molar Deg kPa C kJ: CoolSolve does not support Molar (CoolSolve works
+on a mass basis). The model is solved in SI Mass Deg kPa C kJ (docs/language_reference.md, $UnitSystem)
 ```
 
-- The settings are those of the `UNITSYSTEM()` function, in any case: `SI`/`Eng`, `Mass`/`Molar`,
-  `Deg`/`Rad`, `C`/`K`/`F`/`R`, `Pa`/`kPa`/`bar`/`MPa`/`psia`/`atm`, `J`/`kJ`/`Btu`/`kcal`
-  (separated by blanks or commas). `SI Mass Deg Pa C J`, or any part of it, gives no warning.
 - A word that is none of these settings is named in the same warning
   (`'furlong' is not a unit setting CoolSolve knows`); it is not an error.
-- There is one warning per `$UnitSystem` line that differs. A directive in a comment or in a
-  removed `$IF` branch is not read.
-- The warning does not change the solve: the model is solved in the fixed units. `UNITSYSTEM('kPa')`
-  and `$IF UNITSYSTEM('kPa')` stay false, `UNITSYSTEM('Pa')` stays true, whatever the directive says.
+- A directive in a comment or in a removed `$IF` branch is not read.
+- The thermodynamic diagrams read the solution in the default units: `coolsolve --diagram` refuses a
+  model in other units.
 
-To use such a model, convert it by hand
-([EES import §6](ees_import.md#6-unit-system--manual-conversion)).
+**For a whole folder**, the `unitSystem` key of `coolsolve.conf` gives the units of the models
+that have no directive (and those a directive starts from):
+
+```
+unitSystem = K kPa kJ
+```
 
 #### `$CONSTANT`
 
@@ -574,12 +594,13 @@ END
 |:-----------------------------------|:--------------------------------------------|
 | `CONVERT('from', 'to')`            | Conversion factor so `1 [from] = factor [to]` |
 | `CONVERTTEMP('from', 'to', T)`     | Convert a temperature value between the scales `C`, `K`, `F`, `R` |
-| `UNITSYSTEM('setting')`            | 1 if the unit setting is in use, 0 otherwise (`'SI'`, `'Eng'`, `'Mass'`, `'Molar'`, `'Deg'`, `'Rad'`, `'C'`, `'K'`, `'F'`, `'R'`, `'Pa'`, `'kPa'`, `'bar'`, `'MPa'`, `'psia'`, `'atm'`, `'J'`, `'kJ'`, `'Btu'`, `'kcal'`) — CoolSolve always answers 1 for `SI`, `Mass`, `Deg`, `C`, `Pa` and `J` |
+| `UNITSYSTEM('setting')`            | 1 if the unit setting is in use, 0 otherwise (`'SI'`, `'Eng'`, `'Mass'`, `'Molar'`, `'Deg'`, `'Rad'`, `'C'`, `'K'`, `'F'`, `'R'`, `'Pa'`, `'kPa'`, `'bar'`, `'MPa'`, `'psia'`, `'atm'`, `'J'`, `'kJ'`, `'Btu'`, `'kcal'`) — CoolSolve always answers 1 for `SI`, `Mass`, `Deg`, and for the temperature, pressure and energy of the model (`C`, `Pa`, `J` by default) |
 
 `UNITSYSTEM` lets EES library routines check the unit settings they were
-written for; in CoolSolve such a guard never fires (the unit system is fixed).
-It reports the fixed units whatever a `$UnitSystem` directive of the file says (that
-directive only gets a warning, see *Directives*). An unknown setting name is an error.
+written for. It reports the units of the model: the defaults, or those of its
+`$UnitSystem` directive (see *Directives*), so a guard such as
+`IF (unitsystem('K')=1) THEN CALL error(...)` fires in a model in K, as in EES.
+An unknown setting name is an error.
 
 **`CONVERT` unit strings.** The units are strings (`CONVERT('lbm/hr', 'kg/s')`) or, as in EES, unit
 names written without quotes (`CONVERT(lbm/hr, kg/s)`, see below). A unit string is a product of unit
@@ -654,13 +675,14 @@ h_1 = enthalpy('Water', T=T_1, P=P_1)
 rho = density('R134a', T=10, P=500e3)
 ```
 
-Inputs and outputs follow the **fixed unit system** of CoolSolve:
+Inputs and outputs follow the **unit system of the model**: by default
 temperature is in **°C** (never K), pressure in Pa, energy in J/kg, entropy in
-J/(kg·K). See the warning at the top of this page.
+J/(kg·K). A model in another unit system ([`$UnitSystem`](#unitsystem)) reads
+and writes them in its own units (K, kPa, kJ/kg, kJ/(kg·K), …).
 
 ### Standard properties
 
-| Function                             | Result (CoolSolve units)   |
+| Function                             | Result (default units)     |
 |:-------------------------------------|:---------------------------|
 | `temperature` / `T`                  | °C                         |
 | `pressure` / `P`                     | Pa                         |

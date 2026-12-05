@@ -167,8 +167,9 @@ Use `equations.md` and `report.md` to see which variables appear in the largest 
 
 ### Unit Mismatches (CoolProp)
 
-- **Temperatures are in °C, never K.** CoolSolve's unit system is fixed (see
-  the warning at the top of the [Language Reference](language_reference.md)):
+- **Temperatures are in °C, never K** — unless the model selects K with
+  `$UnitSystem` (see the [Language Reference](language_reference.md#unitsystem)).
+  With the default units
   every `T=...` argument and every value returned by `temperature(...)`,
   `t_sat(...)`, `T_CRIT`, … is in degrees Celsius. CoolProp works internally
   in Kelvin; the `°C ↔ K` conversion is performed automatically by CoolSolve.

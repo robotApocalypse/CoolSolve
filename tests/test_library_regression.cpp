@@ -380,7 +380,7 @@ SolveOutcome solveLikeCli(const fs::path& file, const coolsolve::LibraryStore& l
         }
         // The CLI writes its .sol only when this verification passes (tolerance 1e-3)
         const auto check = coolsolve::checkSolution(runner.getIR(), solve.variables, solve.stringVariables,
-                                                    options.coolpropConfig, 1e-3, &runner.getLookupTableStore());
+                                                    runner.getSolverOptions().coolpropConfig, 1e-3, &runner.getLookupTableStore());
         if (!check.allSatisfied) {
             out.message = "Solution verification failed: " + std::to_string(check.violatedCount) +
                           " equation(s) violated";

@@ -1764,7 +1764,7 @@ TEST_CASE("CoolProp unit hints for suspicious inputs", "[evaluator][unit-hints]"
     }
 }
 
-TEST_CASE("CoolProp error messages mention default units", "[evaluator][errors]") {
+TEST_CASE("CoolProp error messages mention the units of the model", "[evaluator][errors]") {
     coolsolve::EESParser parser;
 
     SECTION("Missing second input mentions units") {
@@ -1781,7 +1781,7 @@ TEST_CASE("CoolProp error messages mention default units", "[evaluator][errors]"
                 sysEval.evaluateBlock(i);
             } catch (const std::exception& e) {
                 std::string msg = e.what();
-                if (msg.find("CoolSolve default units") != std::string::npos) {
+                if (msg.find("units of the model") != std::string::npos) {
                     mentionsUnits = true;
                 }
             }

@@ -39,6 +39,13 @@ double Constants::getValue(const std::string& name) {
     return 0.0;
 }
 
+double Constants::getValue(const std::string& name, const UnitSystem& units) {
+    const double value = getValue(name);
+    if (name == "R#") return UnitConverter::fromSI(value, UnitType::Energy, units.energy);   // per kmol-K
+    if (name == "Po#") return UnitConverter::fromSI(value, UnitType::Pressure, units.pressure);
+    return value;
+}
+
 std::optional<ConstantInfo> Constants::getInfo(const std::string& name) {
     auto it = registry_.find(name);
     if (it != registry_.end()) {

@@ -448,6 +448,15 @@ bool loadSolverOptionsFromFile(const std::string& path, SolverOptions& options) 
             else if (key == "coolpropEnableSuperancillaries") options.coolpropConfig.enableSuperancillaries = parseBool(val);
             else if (key == "coolpropChebyshevDensitySolver") options.coolpropConfig.chebyshevDensitySolver = parseBool(val);
             else if (key == "coolpropIncompChebyshevCaloric") options.coolpropConfig.incompChebyshevCaloric = parseBool(val);
+            // Default units of the folder's models (`unitSystem = K kPa kJ`); a model's $UnitSystem overrides them.
+            else if (key == "unitSystem") {
+                std::string unsupported, unknown;
+                applyUnitSettings(val, options.coolpropConfig.units, &unsupported, &unknown);
+                if (!unsupported.empty())
+                    std::cerr << "[Warning] coolsolve.conf: unitSystem: CoolSolve does not support " << unsupported << "\n";
+                if (!unknown.empty())
+                    std::cerr << "[Warning] coolsolve.conf: unitSystem: unknown unit setting " << unknown << "; ignored\n";
+            }
             // LaTeX report options
             else if (key == "enableLatexReport") options.enableLatexReport = parseBool(val);
             else if (key == "latexCompiler") options.latexCompiler = val;

@@ -402,7 +402,7 @@ int main(int argc, char* argv[]) {
     if (solveResult.success) {
         auto checkResult = coolsolve::checkSolution(
             ir, solveResult.variables, solveResult.stringVariables,
-            options.coolpropConfig, 1e-3, &runner.getLookupTableStore());
+            runner.getSolverOptions().coolpropConfig, 1e-3, &runner.getLookupTableStore());
         
         if (!checkResult.allSatisfied) {
             solutionValid = false;
@@ -518,6 +518,13 @@ int main(int argc, char* argv[]) {
         printRunnerDiagnostics(runner);
         if (!solutionValid) {
             std::cerr << "Error: the diagram is not drawn: the model did not solve\n";
+            return 1;
+        }
+        // The diagrams read the solution in CoolSolve's default units (diagram/cycles.cpp)
+        const coolsolve::UnitSystem& modelUnits = runner.getSolverOptions().coolpropConfig.units;
+        if (coolsolve::describeUnitSystem(modelUnits) != coolsolve::describeUnitSystem(coolsolve::UnitSystem{})) {
+            std::cerr << "Error: the diagram is not drawn: diagrams need the default units (SI Mass Deg Pa C J), "
+                         "and this model is in " << coolsolve::describeUnitSystem(modelUnits) << "\n";
             return 1;
         }
         try {

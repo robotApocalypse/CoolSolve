@@ -1340,7 +1340,7 @@ int startServer(const ServerOptions& options) {
                 
                 // Run variable inference to detect fluids used in the model
                 try {
-                    inferVariables(ir);
+                    inferVariables(ir, parseResult.unitSystem);
                 } catch (...) {
                     // Non-fatal: inference failure shouldn't block parse results
                 }
@@ -1817,7 +1817,7 @@ int startServer(const ServerOptions& options) {
                             runner.getIR(),
                             runner.getSolveResult().variables,
                             runner.getSolveResult().stringVariables,
-                            solverOpts.coolpropConfig,
+                            runner.getSolverOptions().coolpropConfig,   // with the units of the model
                             1e-3,
                             &runner.getLookupTableStore());
                         checkFatalError = checkResult.fatalError;
@@ -2377,11 +2377,14 @@ int startServer(const ServerOptions& options) {
                     writeStringToFile(tmpEes.string(), eescode);
                     EESParser parser;
                     parser.setIncludeResolver(parametricIncludes);
+                    parser.setDefaultUnits(solverOpts.coolpropConfig.units);
                     auto parseResult = parser.parseFile(tmpEes.string());
+                    // solve every point in the model's units
+                    solverOpts.coolpropConfig.units = parseResult.unitSystem;
                     if (parseResult.success) {
                         try {
                             auto templateIR = IR::fromAST(parseResult.program);
-                            inferVariables(templateIR);
+                            inferVariables(templateIR, solverOpts.coolpropConfig.units);
                             initializeVariables(templateIR);
                             cachedAnalysis = StructuralAnalyzer::analyze(templateIR);
                         } catch (...) {
@@ -2449,6 +2452,7 @@ int startServer(const ServerOptions& options) {
                             auto t1 = std::chrono::high_resolution_clock::now();
                             EESParser parser;
                             parser.setIncludeResolver(parametricIncludes);
+                            parser.setDefaultUnits(solverOpts.coolpropConfig.units);
                             auto parseResult = parser.parseFile(tmpEes.string());
                             auto t2 = std::chrono::high_resolution_clock::now();
                             parseMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -2457,6 +2461,7 @@ int startServer(const ServerOptions& options) {
                             
                             t1 = std::chrono::high_resolution_clock::now();
                             IR ir = IR::fromAST(parseResult.program);
+                            setConstantValues(ir, solverOpts.coolpropConfig.units);   // R#, Po# in the model's units
                             t2 = std::chrono::high_resolution_clock::now();
                             irMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
                             

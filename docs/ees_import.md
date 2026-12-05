@@ -53,7 +53,7 @@ tests them on small synthetic files (`python3 tests/test_ees_tools.py`).
 | Content | Where EES keeps it | Extracted by `ees_extract.py` | CoolSolve counterpart |
 |---------|-------------------|:---:|---|
 | Equations window | Binary file, plain Windows-1252 text or RTF ("formatted equations") | ✅ all versions | `<model>.eescode` |
-| Unit system (SI/Eng, mass/molar, °C/K, kPa/bar/Pa, deg/rad, J/kJ) | Bytes following the equations | ✅ EES 7–10 (older files: partially) | Fixed: SI, mass, °C, Pa, J, degrees (§6) |
+| Unit system (SI/Eng, mass/molar, °C/K, kPa/bar/Pa, deg/rad, J/kJ) | Bytes following the equations | ✅ EES 7–10 (older files: partially) | °C/K/F/R, Pa…psia, J/kJ follow `$UnitSystem`; SI, mass, degrees fixed (§6) |
 | Variable information: stored value, guess, lower/upper bounds, units | Fixed-size records | ✅ EES 7–10 (EES 6: best effort) | `<model>.initials` (guesses only; bounds unsupported) |
 | Embedded Lookup tables | Grid of columns (name, units, values) | ✅ | `<model>-<table>.csv` |
 | Parametric tables | Same grid structure, string columns allowed | ✅ | No file equivalent (GUI parametric studies) — kept as reference results |
@@ -204,20 +204,24 @@ stale record than a CoolSolve error.
 
 ## 6. Unit system — manual conversion
 
-CoolSolve's unit system is fixed: **SI, mass basis, °C, Pa, J, degrees for
+CoolSolve's default unit system is **SI, mass basis, °C, Pa, J, degrees for
 trigonometric functions** — the EES setting `$UnitSystem SI MASS DEG PA C J`.
+The `$UnitSystem` directive selects other temperature (C, K, F, R), pressure
+(Pa, kPa, bar, MPa, atm, psia) and energy (J, kJ) units
+([Language Reference](language_reference.md#unitsystem)); `Eng`, `Molar`,
+`Rad`, `Btu` and `kcal` are not supported.
 The extractor decodes the unit settings stored in the EES file and writes them
 as a `$UnitSystem` line at the top of the extracted `.eescode`, so that the
 units of the original are explicit. In the ULiège collection, 288 of the 540
 EES files already use SI-C-Pa-J; the others use kPa/kJ, K, bar or molar units,
 and some the RAD trigonometric setting.
 
-> **Rule: when the EES model uses another unit system, the whole model is
-> converted by hand, equation by equation, by the person doing the import.**
-> Do not rely on the `$UnitSystem` directive (CoolSolve ignores it: a kPa/kJ
-> model would give wrong results; the parser only warns, `P010` with the line of
-> the directive, when the directive differs from `SI MASS DEG PA C J`, and a
-> model with no directive gets no warning at all), do not scale results
+> **Rule for the library: when the EES model uses another unit system, the whole
+> model is converted by hand, equation by equation, by the person doing the import**,
+> so that every library model reads the same way. (A model of your own in kPa/kJ,
+> K, bar, … runs as it is with its `$UnitSystem` line; a molar, English or radian
+> model must be converted, the parser warns, `P010`, about those settings.)
+> Do not scale results
 > automatically, and do not wrap property calls in conversion factors: the
 > converted model must read naturally in SI-°C-Pa-J, like any other library
 > model. Every converted value and every modified equation is checked by hand
@@ -287,8 +291,8 @@ FUNCTIONs and PROCEDUREs:
    guesses with a simplified model
    ([Debugging Models §5](debugging_models.md#step-5-break-the-loop-simplified-model)).
 10. Replace the `$UnitSystem` line by `$UnitSystem SI MASS DEG PA C J` (the
-    `P010` warning of the unconverted file, *"CoolSolve's units are fixed …"*,
-    must be gone when the model is run).
+    a library model reads in SI-°C-Pa-J; a `P010` warning, *"CoolSolve does not
+    support …"*, must not remain when the model is run).
 11. Log the conversion in the README: the converted inputs, the modified
     equations and the constants found.
 

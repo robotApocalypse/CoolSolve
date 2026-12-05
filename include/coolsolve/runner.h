@@ -46,6 +46,8 @@ public:
     const StructuralAnalysisResult& getAnalysisResult() const { return analysisResult_; }
     const SolveResult& getSolveResult() const { return solveResult_; }
     const PipelineTiming& getTiming() const { return timing_; }
+    /// The options of the last run(), with the model's units in coolpropConfig.units.
+    const SolverOptions& getSolverOptions() const { return solverOptions_; }
 
     /// True if the last run solved an equation-based dynamic (INTEGRAL) model.
     bool hasIntegralResult() const { return integralResult_.success || integralModel_; }

@@ -1,4 +1,5 @@
 #include "coolsolve/variable_inference.h"
+#include "coolsolve/constants.h"
 #include "coolsolve/ast.h"
 #include "coolsolve/units.h"
 #include "coolsolve/fluids.h"
@@ -129,10 +130,18 @@ namespace {
     }
 }
 
-void inferVariables(IR& ir) {
-    UnitSystem defaultUnits; // Use default unit system
-    // Note: Ideally we should read $UnitSystem directive if parsed, 
-    // but for now we use the defaults in units.h (SI/EES standard)
+void setConstantValues(IR& ir, const UnitSystem& units) {
+    // The main program's constants are IR variables holding their default-unit values
+    std::vector<std::string> names;
+    for (const auto& entry : ir.getVariables())
+        if (Constants::isConstant(entry.first)) names.push_back(entry.first);
+    for (const auto& name : names)
+        if (VariableInfo* info = ir.getVariableMutable(name)) info->solutionValue = Constants::getValue(name, units);
+}
+
+void inferVariables(IR& ir, const UnitSystem& units) {
+    const UnitSystem& defaultUnits = units;   // the model's units
+    setConstantValues(ir, units);
 
     // 2. Scan for inputs in all function calls
     auto processCall = [&](const FunctionCall& func) {

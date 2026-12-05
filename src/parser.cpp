@@ -248,10 +248,13 @@ public:
             for (const auto& entry : userConstants_) presetConstants_.insert(entry.first);
             result = parsePass(source, filename, integralTableSeen_);
         }
+        result.unitSystem = compileState_.units;
+        result.unitSystemDirective = unitSystemDirectiveSeen_;
         return result;
     }
 
     std::string getLastError() const { return lastError_; }
+    void setDefaultUnits(const UnitSystem& units) { defaultUnits_ = units; }
 
     // ------------------------------------------------------------------------
     // $INCLUDE (CS-FEAT-IMPORT; include_resolver.h)
@@ -448,9 +451,11 @@ private:
     ParseResult parsePass(const std::string& source, const std::string& filename, bool integralTableAssumed) {
         conditionalStack_.clear();
         compileState_ = CompileTimeState{};
+        compileState_.units = defaultUnits_;
         compileState_.integralTable = integralTableAssumed;
         integralTableSeen_ = false;
         integralTableTested_ = false;
+        unitSystemDirectiveSeen_ = false;
         procedureNames_.clear();
         userConstants_.clear();
         imported_.clear();
@@ -747,6 +752,8 @@ private:
     };
     std::vector<ConditionalFrame> conditionalStack_;
     CompileTimeState compileState_;
+    UnitSystem defaultUnits_;              // see setDefaultUnits
+    bool unitSystemDirectiveSeen_ = false;
     bool integralTableSeen_ = false;     // a kept $IntegralTable directive was parsed
     bool integralTableTested_ = false;   // a condition asked for INTEGRALTABLE
 
@@ -1211,7 +1218,7 @@ private:
 
     void validateThermoUserPatterns(ParseResult& result) {
         resetThermoInputHints();
-        UnitSystem units;
+        const UnitSystem& units = compileState_.units;
         std::set<std::string, CaseInsensitiveLess> fluidWarningsDone;
 
         auto inspectThermoCall = [&](const FunctionCall& call, int line) {
@@ -2218,7 +2225,7 @@ private:
     std::optional<double> constantValue(const std::string& name) const {
         const auto it = userConstants_.find(name);
         if (it != userConstants_.end()) return it->second.value;
-        if (Constants::isConstant(name)) return Constants::getValue(name);
+        if (Constants::isConstant(name)) return Constants::getValue(name, compileState_.units);
         return std::nullopt;
     }
 
@@ -3154,28 +3161,18 @@ private:
                (routineKind_ == "FUNCTION" ? " (and in each call)" : " (and in each CALL)");
     }
 
-    /// Text of the P010 warning for the settings of a `$UnitSystem` directive (`SI Mass Deg kPa C kJ`) that are
-    /// not CoolSolve's fixed units, or "" when they all are (or when there is none).
-    std::string unitSystemWarning(const std::string& settings) const {
-        const UnitSystem fixedUnits;
-        std::string asked, unknown;
-        std::string words = settings;
-        std::replace(words.begin(), words.end(), ',', ' ');
-        std::istringstream in(words);
-        for (std::string word; in >> word;) {
-            try {
-                const std::string replacement = unitSettingReplacement(word, fixedUnits);
-                if (!replacement.empty()) asked += (asked.empty() ? "" : ", ") + word + " (" + replacement + ")";
-            } catch (const std::runtime_error&) {
-                unknown += (unknown.empty() ? "'" : ", '") + word + "' is not a unit setting CoolSolve knows";
-            }
-        }
-        if (asked.empty() && unknown.empty()) return "";
-        std::string clauses = asked.empty() ? "" : "this model asks for " + asked;
-        if (!unknown.empty()) clauses += (clauses.empty() ? "" : "; ") + unknown;
-        return "$UnitSystem " + settings + ": CoolSolve's units are fixed (SI, mass basis, degrees, " + fixedUnits.pressure +
-               ", °" + fixedUnits.temperature + ", " + fixedUnits.energy + ") and the directive does not change them: " +
-               clauses + ". Convert the model to SI-C-Pa-J (docs/ees_import.md §6)";
+    /// Applies a `$UnitSystem` directive to the model's units. Returns the P010 warning text for its
+    /// unsupported or unknown settings, or "" if there are none.
+    std::string applyUnitSystemDirective(const std::string& settings) {
+        unitSystemDirectiveSeen_ = true;
+        std::string unsupported, unknown;
+        applyUnitSettings(settings, compileState_.units, &unsupported, &unknown);
+        if (unsupported.empty() && unknown.empty()) return "";
+        std::string clauses = unsupported.empty() ? "" : "CoolSolve does not support " + unsupported;
+        if (!unknown.empty())
+            clauses += (clauses.empty() ? "" : "; ") + unknown + (unknown.find(',') == std::string::npos ? " is not a unit setting" : " are not unit settings") + " CoolSolve knows";
+        return "$UnitSystem " + settings + ": " + clauses + ". The model is solved in " +
+               describeUnitSystem(compileState_.units) + " (docs/language_reference.md, $UnitSystem)";
     }
 
     StmtPtr tryParseDirective(const std::string& line, int lineNum, DiagnosticCollector* diag = nullptr) {
@@ -3222,10 +3219,9 @@ private:
                            "configure integration via the 'integral*' keys in coolsolve.conf.",
                            "parser", lineNum, 1);
             }
-            // $UnitSystem is ignored: CoolSolve's units are fixed, so a model in kPa, kJ, K, ... would be
-            // read in Pa, J, °C silently (CS-GAP-UNITSYSTEM)
+            // $UnitSystem sets the model's units; unsupported settings get a warning (CS-GAP-UNITSYSTEM)
             if (lower == "unitsystem") {
-                const std::string message = unitSystemWarning(trim(removeInlineComments(content)));
+                const std::string message = applyUnitSystemDirective(trim(removeInlineComments(content)));
                 if (!message.empty()) diag->push(DiagnosticSeverity::Warning, "P010", message, "parser", lineNum, 1);
             }
         }
@@ -4696,6 +4692,10 @@ ParseResult EESParser::parseFile(const std::string& filepath) {
 
 void EESParser::setIncludeResolver(std::shared_ptr<const IncludeResolver> resolver) {
     pImpl->includeResolver_ = std::move(resolver);
+}
+
+void EESParser::setDefaultUnits(const UnitSystem& units) {
+    pImpl->setDefaultUnits(units);
 }
 
 std::string EESParser::getLastError() const {

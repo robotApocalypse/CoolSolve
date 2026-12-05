@@ -801,7 +801,7 @@ ADValue ExpressionEvaluator::getVariable(const std::string& name) const {
     // would otherwise read it as an unset local (CS-BUG-PI-FUNCTION). The lookup above comes first: a
     // body that sets a variable named like a constant (a local `c#`) keeps its own value, as before.
     if (Constants::isConstant(name)) {
-        return ADValue::constant(Constants::getValue(name), numVariables_);
+        return ADValue::constant(Constants::getValue(name, coolpropConfig_->units), numVariables_);
     }
 
     // If not found, use default value of 1.0 and record as missing

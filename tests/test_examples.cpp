@@ -297,7 +297,7 @@ ExampleTestResult testExampleFile(const fs::path& filepath) {
                     // Full equation verification: check all equations are satisfied
                     auto checkRes = coolsolve::checkSolution(
                         runner.getIR(), solveRes.variables, solveRes.stringVariables,
-                        options.coolpropConfig, 1e-3, &runner.getLookupTableStore());
+                        runner.getSolverOptions().coolpropConfig, 1e-3, &runner.getLookupTableStore());
                     result.equationCheckDone = true;
                     result.allEquationsSatisfied = checkRes.allSatisfied;
                     result.equationsChecked = checkRes.satisfiedCount + checkRes.violatedCount;

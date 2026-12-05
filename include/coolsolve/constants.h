@@ -4,6 +4,8 @@
 #include <map>
 #include <optional>
 
+#include "coolsolve/units.h"
+
 namespace coolsolve {
 
 struct ConstantInfo {
@@ -19,6 +21,10 @@ public:
     
     // Get the value of a constant (returns 0.0 if not found)
     static double getValue(const std::string& name);
+
+    /// The value of a constant in the model's units: R# per kmol-K in the energy unit, Po# in the pressure
+    /// unit; the others (To# included) do not depend on units. Returns 0.0 if not found.
+    static double getValue(const std::string& name, const UnitSystem& units);
     
     // Get full info for a constant
     static std::optional<ConstantInfo> getInfo(const std::string& name);

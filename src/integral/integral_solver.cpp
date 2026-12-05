@@ -258,7 +258,7 @@ std::unique_ptr<IntegralSolver::ReducedSystem> IntegralSolver::buildReduced(
     // Build the reduced IR, run inference/initialisation on it, then copy the user's
     // guesses / loaded initials from the full IR.
     sys->ir = std::make_unique<IR>(IR::fromAST(prog));
-    inferVariables(*sys->ir);
+    inferVariables(*sys->ir, solverOpts_.coolpropConfig.units);
     initializeVariables(*sys->ir);
     for (const auto& [name, info] : sys->ir->getVariables()) {
         (void)info;

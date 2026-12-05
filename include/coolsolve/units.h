@@ -56,7 +56,7 @@ bool unitSettingActive(const std::string& setting, const UnitSystem& units);
 /**
  * @brief What CoolSolve does with a unit setting of EES that is not in use.
  *
- * Used to warn about a `$UnitSystem` directive, which CoolSolve ignores (its units are fixed).
+ * Used to warn about the settings of a `$UnitSystem` directive that CoolSolve does not support (applyUnitSetting).
  * @return empty when `setting` is in use (`unitSettingActive`), else a phrase such as
  *         `pressures are read in Pa` (for `kPa`, `bar`, ...), `energies are read in J`,
  *         `temperatures are read in °C`, `angles are read in degrees`,
@@ -64,6 +64,26 @@ bool unitSettingActive(const std::string& setting, const UnitSystem& units);
  * @throws std::runtime_error for an unknown setting, as unitSettingActive.
  */
 std::string unitSettingReplacement(const std::string& setting, const UnitSystem& units);
+
+/**
+ * @brief Applies one `$UnitSystem` setting (e.g. `kPa`) to `units`. Supported:
+ *  - temperature `C`, `K`, `F`, `R`; pressure `Pa`, `kPa`, `bar`, `MPa`, `atm`, `psia`; energy `J`, `kJ`;
+ *  - `SI`, `Mass`, `Deg` (always in use).
+ * @return false for an unsupported setting (`Eng`, `Molar`, `Rad`, `Btu`, `kcal`), leaving `units` unchanged.
+ * @throws std::runtime_error for an unknown setting, as unitSettingActive.
+ */
+bool applyUnitSetting(const std::string& setting, UnitSystem& units);
+
+/**
+ * @brief Applies every setting of `settings` (e.g. `SI Mass Deg kPa K kJ`) to `units`.
+ * @param unsupported optional: receives the unsupported settings, each with what is used instead.
+ * @param unknown optional: receives the words that are not unit settings.
+ */
+void applyUnitSettings(const std::string& settings, UnitSystem& units, std::string* unsupported = nullptr,
+                       std::string* unknown = nullptr);
+
+/// The settings of `units` written as a `$UnitSystem` directive would write them: `SI Mass Deg Pa C J`.
+std::string describeUnitSystem(const UnitSystem& units);
 
 /**
  * @brief Whether `name` is the symbol of a unit that `CONVERT` knows (K, C, kPa, bar, kJ, kg, m, s, kW, hp, lbf, ...).

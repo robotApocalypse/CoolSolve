@@ -75,7 +75,10 @@ bool CoolSolveRunner::run(const SolverOptions& options, bool enableTracing) {
     auto t1 = std::chrono::high_resolution_clock::now();
     EESParser parser;
     if (includeResolver_) parser.setIncludeResolver(includeResolver_);
+    parser.setDefaultUnits(options.coolpropConfig.units);   // the unitSystem key of coolsolve.conf
     parseResult_ = parser.parseFile(inputFile_);
+    // Solve in the model's own units ($UnitSystem)
+    solverOptions_.coolpropConfig.units = parseResult_.unitSystem;
     auto t2 = std::chrono::high_resolution_clock::now();
     timing_.parse_time_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
     
@@ -118,7 +121,7 @@ bool CoolSolveRunner::run(const SolverOptions& options, bool enableTracing) {
     // 3. Infer & Initialize Variables
     try {
         t1 = std::chrono::high_resolution_clock::now();
-        inferVariables(*ir_);
+        inferVariables(*ir_, solverOptions_.coolpropConfig.units);
         initializeVariables(*ir_);
         t2 = std::chrono::high_resolution_clock::now();
         timing_.infer_time_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -164,9 +167,9 @@ bool CoolSolveRunner::run(const SolverOptions& options, bool enableTracing) {
 
         if (integralModel_) {
             // ----- Dynamic (INTEGRAL) path -----
-            IntegralSolver isolver(parseResult_.program, *ir_, analysisResult_, options,
+            IntegralSolver isolver(parseResult_.program, *ir_, analysisResult_, solverOptions_,
                                    &lookupTableStore_);
-            integralResult_ = isolver.solve(makeIntegratorOptions(options));
+            integralResult_ = isolver.solve(makeIntegratorOptions(solverOptions_));
             // Map the integral result onto solveResult_ so the existing
             // debug/JSON/.sol downstream code keeps working unchanged.
             solveResult_.success = integralResult_.success;
@@ -180,9 +183,9 @@ bool CoolSolveRunner::run(const SolverOptions& options, bool enableTracing) {
             solveResult_.diagnostics = integralResult_.diagnostics;
         } else {
             // ----- Algebraic path (unchanged) -----
-            Solver solver(*ir_, analysisResult_, options.coolpropConfig);
+            Solver solver(*ir_, analysisResult_, solverOptions_.coolpropConfig);
             solver.setLookupTableStore(&lookupTableStore_);
-            solveResult_ = solver.solve(options, enableTracing);
+            solveResult_ = solver.solve(solverOptions_, enableTracing);
         }
 
         t2 = std::chrono::high_resolution_clock::now();

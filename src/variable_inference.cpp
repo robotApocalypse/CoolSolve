@@ -67,13 +67,18 @@ namespace {
         if (n == "pressure" || n == "p") return PropMapping{"P", UnitType::Pressure};
         if (n == "enthalpy" || n == "h") return PropMapping{"H", UnitType::SpecificEnergy};
         if (n == "entropy" || n == "s") return PropMapping{"S", UnitType::SpecificEntropy};
-        if (n == "internalenergy" || n == "u") return PropMapping{"U", UnitType::SpecificEnergy};
+        // intenergy is the EES name; internalenergy an alias
+        if (n == "intenergy" || n == "internalenergy" || n == "u") return PropMapping{"U", UnitType::SpecificEnergy};
         if (n == "volume" || n == "v") return PropMapping{kVolumeCode, UnitType::SpecificVolume};
         if (n == "density" || n == "rho") return PropMapping{"D", UnitType::Density};
         if (n == "quality" || n == "x" || n == "q") return PropMapping{"Q", UnitType::Dimensionless};
         if (n == "viscosity" || n == "mu") return PropMapping{"V", UnitType::Viscosity};
         if (n == "conductivity" || n == "k") return PropMapping{"L", UnitType::Conductivity};
-        if (n == "specheat" || n == "cp") return PropMapping{"C", UnitType::SpecificHeat};
+        if (n == "specheat" || n == "specificheat" || n == "cp" || n == "c_p") return PropMapping{"C", UnitType::SpecificHeat};
+        if (n == "cv" || n == "c_v") return PropMapping{"O", UnitType::SpecificHeat};
+        // saturation functions: their result is a temperature or a pressure
+        if (n == "t_sat" || n == "tsat") return PropMapping{"T", UnitType::Temperature};
+        if (n == "p_sat" || n == "psat") return PropMapping{"P", UnitType::Pressure};
         
         return std::nullopt;
     }

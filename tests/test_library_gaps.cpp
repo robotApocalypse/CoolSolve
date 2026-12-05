@@ -20646,6 +20646,30 @@ TEST_CASE("CS-GAP-UNITSYSTEM-RAD: the trigonometric functions in radians", "[lib
     CHECK_THAT(inv["z"], WithinRel(pi / 6, 1e-9));
 }
 
+TEST_CASE("CS-GAP-UNIT-INFER-NAMES: the results of intenergy, cv, T_sat and P_sat get their units",
+          "[library-gaps][unitsystem]") {
+    // intenergy is the EES name of the internal energy: its inputs and result had no unit
+    const auto run = runModel(R"($UnitSystem SI Molar Deg kPa K kJ
+T1 = 298.15
+u = intenergy(O2, T=T1)
+cv1 = cv(N2, T=T1, P=100)
+c1 = specheat(N2, T=T1, P=100)
+Ts = T_sat(Water, P=100)
+Ps = P_sat(Water, T=373.15)
+)");
+    INFO(run.message);
+    REQUIRE(run.solveOk);
+    CHECK(run.units.at("T1") == "K");
+    CHECK(run.units.at("u") == "kJ/kmol");
+    CHECK(run.units.at("cv1") == "kJ/kmol-K");
+    CHECK(run.units.at("c1") == "kJ/kmol-K");
+    CHECK(run.units.at("Ts") == "K");
+    CHECK(run.units.at("Ps") == "kPa");
+    const auto mass = runModel("u = intenergy(Water, T=100, P=1E5)\n");
+    REQUIRE(mass.solveOk);
+    CHECK(mass.units.at("u") == "J/kg");
+}
+
 TEST_CASE("CS-GAP-UNITSYSTEM: what stays as before (negative tests)", "[library-gaps][unitsystem]") {
     // no directive: the default units, no warning
     CHECK(unitSystemWarningOf("x = 1\n") == "");

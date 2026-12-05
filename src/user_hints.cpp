@@ -29,16 +29,19 @@ static bool isTemperatureCelsius(const UnitSystem& units) {
 }
 
 static bool isSpecificEnergyJkg(const UnitSystem& units) {
+    if (units.molar()) return false;   // per kmol: the sizes of the hints do not apply
     const std::string u = lowerCopy(units.specific_energy);
     return u.empty() || u == "j/kg";
 }
 
 static bool isSpecificEntropyJkgK(const UnitSystem& units) {
+    if (units.molar()) return false;
     const std::string u = lowerCopy(units.specific_entropy);
     return u.empty() || u == "j/kg-k" || u == "j/kgk";
 }
 
 static bool isDensityKgm3(const UnitSystem& units) {
+    if (units.molar()) return false;
     const std::string u = lowerCopy(units.density);
     return u.empty() || u == "kg/m^3" || u == "kg/m3";
 }
@@ -371,8 +374,8 @@ void warnLiBrSolutionCaloric(DiagnosticCollector* diag) {
 std::string coolPropUnitsReminder(const UnitSystem& units) {
     return " (units of the model: T in " + units.temperature +
            ", P in " + units.pressure +
-           ", H in " + units.specific_energy +
-           ", S in " + units.specific_entropy + ")";
+           ", H in " + displayUnit(UnitType::SpecificEnergy, units) +
+           ", S in " + displayUnit(UnitType::SpecificEntropy, units) + ")";
 }
 
 std::string unknownFluidErrorMessage(const std::string& eesFluidName) {

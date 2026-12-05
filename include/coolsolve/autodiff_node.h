@@ -428,9 +428,9 @@ inline ADValue operator/(double c, const ADValue& x) {
 // A type alias for math functions that work with ADValues
 using ADFunction = std::function<ADValue(const std::vector<ADValue>&)>;
 
-// Registry of standard math functions (sin, cos, etc.)
+// Registry of standard math functions (sin, cos, etc.). Trig angles are in degrees, or radians if `radians`.
 ADValue evaluateStandardFunction(const std::string& funcName, 
-                                  const std::vector<ADValue>& args);
+                                  const std::vector<ADValue>& args, bool radians = false);
 
 /**
  * @brief Darcy friction factor of the Colebrook-White equation (built-in procedure `Colebrook`).

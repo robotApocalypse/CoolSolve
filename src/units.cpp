@@ -369,8 +369,10 @@ double convertTemperature(double value, const std::string& from, const std::stri
 
 bool unitSettingActive(const std::string& setting, const UnitSystem& units) {
     const std::string s = normalize(setting);
-    if (s == "si" || s == "mass" || s == "deg") return true;
-    if (s == "eng" || s == "molar" || s == "rad") return false;
+    if (s == "si") return true;
+    if (s == "eng") return false;
+    if (s == "mass" || s == "molar") return normalize(units.basis) == s;
+    if (s == "deg" || s == "rad") return normalize(units.angle) == s;
     for (const char* t : {"c", "k", "f", "r"})
         if (s == t) return normalize(units.temperature) == s;
     for (const char* p : {"pa", "kpa", "mpa", "bar", "psia", "atm"})
@@ -385,8 +387,8 @@ std::string unitSettingReplacement(const std::string& setting, const UnitSystem&
     if (unitSettingActive(setting, units)) return "";   // throws for an unknown setting
     const std::string s = normalize(setting);
     if (s == "eng") return "CoolSolve works in SI";
-    if (s == "molar") return "CoolSolve works on a mass basis";
-    if (s == "rad") return "angles are read in degrees";
+    if (s == "mass" || s == "molar") return "the specific properties are per " + std::string(units.molar() ? "kmol" : "kg");
+    if (s == "deg" || s == "rad") return std::string("angles are read in ") + (units.radians() ? "radians" : "degrees");
     for (const char* t : {"c", "k", "f", "r"})
         if (s == t) return std::string("temperatures are read in ") + (normalize(units.temperature) == "k" ? "" : "°") + units.temperature;
     for (const char* p : {"pa", "kpa", "mpa", "bar", "psia", "atm"})
@@ -396,8 +398,16 @@ std::string unitSettingReplacement(const std::string& setting, const UnitSystem&
 
 bool applyUnitSetting(const std::string& setting, UnitSystem& units) {
     const std::string s = normalize(setting);
-    if (s == "si" || s == "mass" || s == "deg") return true;
-    if (s == "eng" || s == "molar" || s == "rad" || s == "btu" || s == "kcal") return false;
+    if (s == "si") return true;
+    if (s == "eng" || s == "btu" || s == "kcal") return false;
+    if (s == "mass" || s == "molar") {
+        units.basis = s == "mass" ? "Mass" : "Molar";
+        return true;
+    }
+    if (s == "deg" || s == "rad") {
+        units.angle = s == "deg" ? "Deg" : "Rad";
+        return true;
+    }
     // canonical spellings, as UnitConverter expects them
     static const std::map<std::string, std::string> temperatures = {{"c", "C"}, {"k", "K"}, {"f", "F"}, {"r", "R"}};
     static const std::map<std::string, std::string> pressures = {
@@ -438,7 +448,36 @@ void applyUnitSettings(const std::string& settings, UnitSystem& units, std::stri
 }
 
 std::string describeUnitSystem(const UnitSystem& units) {
-    return "SI Mass Deg " + units.pressure + " " + units.temperature + " " + units.energy;
+    return "SI " + units.basis + " " + units.angle + " " + units.pressure + " " + units.temperature + " " + units.energy;
+}
+
+std::string displayUnit(UnitType type, const UnitSystem& units) {
+    const std::string perKmol = units.molar() ? "kmol" : "kg";
+    switch (type) {
+        case UnitType::Temperature: return units.temperature;
+        case UnitType::Pressure: return units.pressure;
+        case UnitType::SpecificEnergy: return units.energy + "/" + perKmol;
+        case UnitType::SpecificEntropy:
+        case UnitType::SpecificHeat: return units.energy + "/" + perKmol + "-K";
+        case UnitType::Density: return units.molar() ? "kmol/m^3" : units.density;
+        case UnitType::SpecificVolume: return units.molar() ? "m^3/kmol" : units.specific_volume;
+        case UnitType::Viscosity: return units.viscosity;
+        case UnitType::Conductivity: return units.conductivity;
+        default: return "";
+    }
+}
+
+bool massBasisUnit(const std::string& unit, std::string& massUnit, int& power) {
+    if (unit == "kmol/m^3" || unit == "kmol/m3") {
+        massUnit = "kg/m^3";
+        power = -1;
+        return true;
+    }
+    const size_t at = unit.find("/kmol");
+    if (at == std::string::npos) return false;
+    massUnit = unit.substr(0, at) + "/kg" + unit.substr(at + 5);   // J/kmol-K -> J/kg-K, m^3/kmol -> m^3/kg
+    power = 1;
+    return true;
 }
 
 double UnitConverter::toSI(double value, UnitType type, const std::string& unit) {

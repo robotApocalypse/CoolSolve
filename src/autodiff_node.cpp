@@ -136,7 +136,7 @@ ADValue colebrookFrictionFactor(const ADValue& re, const ADValue& rr) {
 // ============================================================================
 
 ADValue evaluateStandardFunction(const std::string& funcName, 
-                                  const std::vector<ADValue>& args) {
+                                  const std::vector<ADValue>& args, bool radians) {
     // Convert function name to lowercase for case-insensitive matching
     std::string name = funcName;
     std::transform(name.begin(), name.end(), name.begin(), ::tolower);
@@ -234,9 +234,9 @@ ADValue evaluateStandardFunction(const std::string& funcName,
     if (args.size() == 1) {
         const ADValue& x = args[0];
         
-        // EES convention: trig functions use degrees
-        constexpr double deg2rad = 3.14159265358979323846 / 180.0;
-        constexpr double rad2deg = 180.0 / 3.14159265358979323846;
+        // EES convention: trig functions use degrees, or radians with $UnitSystem ... Rad
+        const double deg2rad = radians ? 1.0 : 3.14159265358979323846 / 180.0;
+        const double rad2deg = radians ? 1.0 : 180.0 / 3.14159265358979323846;
         
         if (name == "sin") { ADValue xrad = x * ADValue::constant(deg2rad, x.gradient.size()); return sin(xrad); }
         if (name == "cos") { ADValue xrad = x * ADValue::constant(deg2rad, x.gradient.size()); return cos(xrad); }
@@ -303,10 +303,10 @@ ADValue evaluateStandardFunction(const std::string& funcName,
         }
         if (name == "atan2") {
             // atan2(y, x) = atan(y/x) with proper quadrant handling
-            // Returns result in degrees (EES convention)
-            double val = std::atan2(x.value, y.value) * 180.0 / 3.14159265358979323846;
+            // Returns result in degrees (EES convention), or in radians with $UnitSystem ... Rad
+            const double rad2deg = radians ? 1.0 : 180.0 / 3.14159265358979323846;
+            double val = std::atan2(x.value, y.value) * rad2deg;
             double denom = x.value * x.value + y.value * y.value;
-            double rad2deg = 180.0 / 3.14159265358979323846;
             ADValue z(val, x.gradient.size());
             for (size_t i = 0; i < z.gradient.size(); ++i) {
                 z.gradient[i] = rad2deg * (y.value * x.gradient[i] - x.value * y.gradient[i]) / denom;

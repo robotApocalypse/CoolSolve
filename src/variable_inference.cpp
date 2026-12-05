@@ -91,19 +91,9 @@ namespace {
         return (code == "D" || code == kVolumeCode) ? "V" : code;
     }
 
+    /// The unit of an inferred variable: that of the model, per kmol on a molar basis (displayUnit).
     std::string getUnitString(UnitType type, const UnitSystem& units) {
-        switch (type) {
-            case UnitType::Temperature: return units.temperature;
-            case UnitType::Pressure: return units.pressure;
-            case UnitType::SpecificEnergy: return units.specific_energy;
-            case UnitType::SpecificEntropy: return units.specific_entropy;
-            case UnitType::Density: return units.density;
-            case UnitType::SpecificVolume: return units.specific_volume;
-            case UnitType::Viscosity: return units.viscosity;
-            case UnitType::Conductivity: return units.conductivity;
-            case UnitType::SpecificHeat: return units.specific_heat;
-            default: return "";
-        }
+        return displayUnit(type, units);
     }
 
     // recursive visitor to find function calls
@@ -229,6 +219,21 @@ void inferVariables(IR& ir, const UnitSystem& units) {
     }
 }
 
+/// `valSI` (per kg) in `unit`; a per-kmol unit is scaled by the molar mass of `cpFluid` (left per kg if unknown).
+static double guessInUnit(double valSI, UnitType type, const std::string& unit, const std::string& cpFluid, bool idealGas) {
+    std::string massUnit;
+    int power = 0;
+    if (!massBasisUnit(unit, massUnit, power)) return UnitConverter::fromSI(valSI, type, unit);
+    const double value = UnitConverter::fromSI(valSI, type, massUnit);
+    double m = 0.0;
+    try {
+        m = idealGas ? idealGasMolarMass(cpFluid) * 1000.0 : CoolProp::PropsSI("M", "T", 300, "P", 101325, cpFluid) * 1000.0;
+    } catch (...) {
+        return value;
+    }
+    return std::isfinite(m) && m > 0.0 ? value * std::pow(m, power) : value;
+}
+
 // Helper to try computing a property value at given conditions
 // Returns true if successful, false otherwise
 static bool tryComputeProperty(const std::string& cpFluid, const std::string& prop,
@@ -313,8 +318,8 @@ std::optional<double> computeThermoGuessAt(const std::string& inferredFluid,
     if (propMap->unitType == UnitType::SpecificEnergy)  valSI += ref.h_offset;
     if (propMap->unitType == UnitType::SpecificEntropy) valSI += ref.s_offset;
 
-    return UnitConverter::fromSI(valSI, propMap->unitType, units.empty()
-        ? getUnitString(propMap->unitType, defaultUnits) : units);
+    return guessInUnit(valSI, propMap->unitType, units.empty() ? getUnitString(propMap->unitType, defaultUnits) : units,
+                       cpFluid, fluid->getType() == FluidType::IdealGas);
 }
 
 void initializeVariables(IR& ir) {
@@ -416,7 +421,8 @@ void initializeVariables(IR& ir) {
                         if (propMap->unitType == UnitType::SpecificEntropy) {
                             valSI += fluid->getReferenceState().s_offset;
                         }
-                        value = UnitConverter::fromSI(valSI, propMap->unitType, info.units);
+                        value = guessInUnit(valSI, propMap->unitType, info.units, cpFluid,
+                                            fluid->getType() == FluidType::IdealGas);
                     } else {
                         value = valSI;
                     }

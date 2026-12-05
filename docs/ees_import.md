@@ -53,7 +53,7 @@ tests them on small synthetic files (`python3 tests/test_ees_tools.py`).
 | Content | Where EES keeps it | Extracted by `ees_extract.py` | CoolSolve counterpart |
 |---------|-------------------|:---:|---|
 | Equations window | Binary file, plain Windows-1252 text or RTF ("formatted equations") | ✅ all versions | `<model>.eescode` |
-| Unit system (SI/Eng, mass/molar, °C/K, kPa/bar/Pa, deg/rad, J/kJ) | Bytes following the equations | ✅ EES 7–10 (older files: partially) | °C/K/F/R, Pa…psia, J/kJ follow `$UnitSystem`; SI, mass, degrees fixed (§6) |
+| Unit system (SI/Eng, mass/molar, °C/K, kPa/bar/Pa, deg/rad, J/kJ) | Bytes following the equations | ✅ EES 7–10 (older files: partially) | °C/K/F/R, Pa…psia, J/kJ, Mass/Molar, Deg/Rad follow `$UnitSystem`; SI fixed (§6) |
 | Variable information: stored value, guess, lower/upper bounds, units | Fixed-size records | ✅ EES 7–10 (EES 6: best effort) | `<model>.initials` (guesses only; bounds unsupported) |
 | Embedded Lookup tables | Grid of columns (name, units, values) | ✅ | `<model>-<table>.csv` |
 | Parametric tables | Same grid structure, string columns allowed | ✅ | No file equivalent (GUI parametric studies) — kept as reference results |
@@ -207,9 +207,10 @@ stale record than a CoolSolve error.
 CoolSolve's default unit system is **SI, mass basis, °C, Pa, J, degrees for
 trigonometric functions** — the EES setting `$UnitSystem SI MASS DEG PA C J`.
 The `$UnitSystem` directive selects other temperature (C, K, F, R), pressure
-(Pa, kPa, bar, MPa, atm, psia) and energy (J, kJ) units
-([Language Reference](language_reference.md#unitsystem)); `Eng`, `Molar`,
-`Rad`, `Btu` and `kcal` are not supported.
+(Pa, kPa, bar, MPa, atm, psia) and energy (J, kJ) units, the Mass or Molar
+basis and Deg or Rad angles
+([Language Reference](language_reference.md#unitsystem)); `Eng`, `Btu` and
+`kcal` are not supported.
 The extractor decodes the unit settings stored in the EES file and writes them
 as a `$UnitSystem` line at the top of the extracted `.eescode`, so that the
 units of the original are explicit. In the ULiège collection, 288 of the 540
@@ -219,7 +220,7 @@ and some the RAD trigonometric setting.
 > **Rule for the library: when the EES model uses another unit system, the whole
 > model is converted by hand, equation by equation, by the person doing the import**,
 > so that every library model reads the same way. (A model of your own in kPa/kJ,
-> K, bar, … runs as it is with its `$UnitSystem` line; a molar, English or radian
+> K, bar, molar, radians … runs as it is with its `$UnitSystem` line; an English
 > model must be converted, the parser warns, `P010`, about those settings.)
 > Do not scale results
 > automatically, and do not wrap property calls in conversion factors: the

@@ -326,7 +326,8 @@ double IntegralSolver::evalBaseExpr(
         std::vector<ADValue> args;
         for (const auto& a : expr->as<FunctionCall>().args)
             args.push_back(ADValue::constant(evalBaseExpr(a, vars), 0));
-        return evaluateStandardFunction(expr->as<FunctionCall>().name, args).value;
+        return evaluateStandardFunction(expr->as<FunctionCall>().name, args,
+                                        solverOpts_.coolpropConfig.units.radians()).value;
     }
     return 0.0;
 }

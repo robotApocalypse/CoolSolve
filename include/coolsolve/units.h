@@ -40,14 +40,27 @@ struct UnitSystem {
     std::string specific_entropy = "J/kg-K";
     std::string density = "kg/m^3";
     std::string specific_volume = "m^3/kg";
+    // Specific-property basis, "Mass" or "Molar". The fields above stay per kg; on a molar basis the property
+    // functions scale by the fluid's molar mass, and displayUnit() gives the per-kmol label.
+    std::string basis = "Mass";
+    std::string angle = "Deg";   ///< "Deg" or "Rad": the angles of the trigonometric functions
+
+    bool molar() const { return basis == "Molar"; }
+    bool radians() const { return angle == "Rad"; }
 };
+
+/// The unit shown for a quantity of `type`: per kmol on a molar basis, "" if dimensionless.
+std::string displayUnit(UnitType type, const UnitSystem& units);
+
+/// Splits a per-kmol unit (kJ/kmol, kmol/m^3, ...) into its per-kg unit and the power p of the molar mass M,
+/// with value per kmol = value per kg * M^p. Returns false for a unit that is not per kmol.
+bool massBasisUnit(const std::string& unit, std::string& massUnit, int& power);
 
 /**
  * @brief `UNITSYSTEM('setting')` of EES: whether that unit setting is the one in use.
  *
- * CoolSolve works in SI on a mass basis with angles in degrees (`SI`, `Mass`, `Deg`
- * are always in use, `Eng`, `Molar`, `Rad` never); temperature, pressure and energy
- * follow `units`. Shared by the `UNITSYSTEM()` function (evaluator) and the
+ * CoolSolve works in SI (`SI` always in use, `Eng` never); the basis (Mass/Molar),
+ * the angles (Deg/Rad), temperature, pressure and energy follow `units`. Shared by the `UNITSYSTEM()` function (evaluator) and the
  * `$IF UNITSYSTEM('XX')` directive (parser).
  * @throws std::runtime_error for an unknown setting.
  */
@@ -67,9 +80,10 @@ std::string unitSettingReplacement(const std::string& setting, const UnitSystem&
 
 /**
  * @brief Applies one `$UnitSystem` setting (e.g. `kPa`) to `units`. Supported:
+ *  - basis `Mass`, `Molar`; angles `Deg`, `Rad`;
  *  - temperature `C`, `K`, `F`, `R`; pressure `Pa`, `kPa`, `bar`, `MPa`, `atm`, `psia`; energy `J`, `kJ`;
- *  - `SI`, `Mass`, `Deg` (always in use).
- * @return false for an unsupported setting (`Eng`, `Molar`, `Rad`, `Btu`, `kcal`), leaving `units` unchanged.
+ *  - `SI` (always in use).
+ * @return false for an unsupported setting (`Eng`, `Btu`, `kcal`), leaving `units` unchanged.
  * @throws std::runtime_error for an unknown setting, as unitSettingActive.
  */
 bool applyUnitSetting(const std::string& setting, UnitSystem& units);
@@ -82,7 +96,7 @@ bool applyUnitSetting(const std::string& setting, UnitSystem& units);
 void applyUnitSettings(const std::string& settings, UnitSystem& units, std::string* unsupported = nullptr,
                        std::string* unknown = nullptr);
 
-/// The settings of `units` written as a `$UnitSystem` directive would write them: `SI Mass Deg Pa C J`.
+/// The settings of `units` written as a `$UnitSystem` directive would write them: `SI Mass Deg Pa C J`, `SI Molar Rad kPa K kJ`.
 std::string describeUnitSystem(const UnitSystem& units);
 
 /**

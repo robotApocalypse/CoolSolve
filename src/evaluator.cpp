@@ -1069,6 +1069,11 @@ std::string ExpressionEvaluator::evaluateString(const ExprPtr& expr) {
                 else if (lk == "h") siv = UnitConverter::toSI(raw, UnitType::SpecificEnergy, units.specific_energy);
                 else if (lk == "s") siv = UnitConverter::toSI(raw, UnitType::SpecificEntropy, units.specific_entropy);
                 else if (lk == "d" || lk == "rho") siv = UnitConverter::toSI(raw, UnitType::Density, units.density);
+                if (units.molar() && (lk == "h" || lk == "s" || lk == "d" || lk == "rho")) {   // per kmol -> per kg
+                    auto st = g_abstractStateCache.getOrCreate(coolpropConfig_->getBackendString(), fluid->getCoolPropName());
+                    const double m = st->molar_mass() * KG_PER_KMOL;
+                    siv = (lk == "h" || lk == "s") ? siv / m : siv * m;
+                }
                 stateSI[lk] = siv;
             }
             if (stateSI.size() != 2) {
@@ -1298,7 +1303,7 @@ static bool reachesStandardFunction(const FunctionCall& func, const FunctionTabl
         std::vector<ADValue> args;
         args.reserve(func.args.size());
         for (const auto& arg : func.args) args.push_back(evaluate(arg));
-        return evaluateStandardFunction(func.name, args);
+        return evaluateStandardFunction(func.name, args, coolpropConfig_->units.radians());
     }
 
     // The dispatch by name: a function treated here by its name is listed in isFunctionTreatedByName
@@ -1365,8 +1370,10 @@ static bool reachesStandardFunction(const FunctionCall& func, const FunctionTabl
         if (const std::string why = heatingValues(*fuel, values); !why.empty())
             throw std::runtime_error(func.name + "(" + fuelName + "): " + why);
         const double perKg = name == "lowerheatingvalue" ? values.lowerPerKg() : values.higherPerKg();
-        return ADValue::constant(UnitConverter::fromSI(perKg, UnitType::SpecificEnergy, coolpropConfig_->units.specific_energy),
-                                 numVariables_);
+        // per kmol of fuel on a molar basis ($UnitSystem ... Molar)
+        const double basisFactor = coolpropConfig_->units.molar() ? values.molarMass : 1.0;
+        return ADValue::constant(UnitConverter::fromSI(perKg, UnitType::SpecificEnergy, coolpropConfig_->units.specific_energy) *
+                                 basisFactor, numVariables_);
     }
 
     // X_LIBR, H_LIBR, T_LIBR and P_LIBR('SI', ...): lithium bromide - water solution (ASHRAE correlations), and the EES
@@ -1465,7 +1472,7 @@ static bool reachesStandardFunction(const FunctionCall& func, const FunctionTabl
         return ADValue::constant(3.14159265358979323846, numVariables_);
     }
 
-    return evaluateStandardFunction(func.name, args);
+    return evaluateStandardFunction(func.name, args, coolpropConfig_->units.radians());
 }
 
 ExpressionEvaluator ExpressionEvaluator::makeBodyEvaluator(const char* kind, const std::string& name) const {
@@ -1571,6 +1578,9 @@ static void requireHumidAirInputs(const std::map<std::string, ADValue>& inputs) 
 ADValue ExpressionEvaluator::evaluateHumidAirProperty(const std::string& funcName, const std::string& label,
                                                       const std::string& fluidName,
                                                       const std::map<std::string, ADValue>& inputs) {
+    if (coolpropConfig_->units.molar())
+        throw std::runtime_error(label + "(" + fluidName + "): the molar basis ($UnitSystem ... Molar) is not supported for "
+                                 "humid air, whose composition varies: use Mass for this model");
     const UnitSystem& units = coolpropConfig_->units;
     std::vector<std::string> inputNamesList;
     std::vector<ADValue> inputValues;
@@ -1997,6 +2007,13 @@ ADValue ExpressionEvaluator::evaluateCoolPropFunction(const FunctionCall& func) 
         inputs[lowerArgName] = evaluate(argExpr);
     }
     
+    // No molar basis for mixtures of variable composition (no single molar mass)
+    if (coolpropConfig_->units.molar() &&
+        (fluid->getType() == FluidType::AmmoniaWater || fluid->getType() == FluidType::HumidAir) &&
+        funcName != "molarmass" && funcName != "mm")
+        throw std::runtime_error(func.name + "(" + eesFluidName + "): the molar basis ($UnitSystem ... Molar) is not "
+                                 "supported for " + eesFluidName + ", whose composition varies: use Mass for this model");
+
     // The ammonia-water mixture NH3H2O has its own property model (src/evaluator_nh3h2o.cpp)
     if (fluid->getType() == FluidType::AmmoniaWater) return evaluateAmmoniaWaterFunction(func, funcName, inputs);
 
@@ -2495,6 +2512,33 @@ ADValue ExpressionEvaluator::evaluateCoolPropFunction(const FunctionCall& func) 
         }
     }
     
+    // Molar basis: inputs are converted per kg here, the result per kmol in postProcess
+    // (value per kmol = value per kg * molarFactor).
+    double molarMass = 1.0;   // kg/kmol
+    if (units.molar()) {
+        if (fluid->getType() == FluidType::Incompressible)
+            throw std::runtime_error(func.name + "(" + eesFluidName + "): an incompressible fluid has no molar mass in "
+                                     "CoolProp, so the molar basis ($UnitSystem ... Molar) cannot be used with it");
+        if (fluid->getType() == FluidType::IdealGas) {
+            molarMass = idealGasMolarMass(cpFluidName) * KG_PER_KMOL;
+        } else {
+            auto state = g_abstractStateCache.getOrCreate(coolpropConfig_->getBackendString(), cpFluidName);
+            molarMass = state->molar_mass() * KG_PER_KMOL;
+        }
+        if (!(molarMass > 0.0) || !std::isfinite(molarMass))
+            throw std::runtime_error(func.name + "(" + eesFluidName + "): no molar mass for the molar basis");
+    }
+    auto molarFactor = [&](UnitType t, bool isVolume) -> double {
+        if (!units.molar()) return 1.0;
+        if (t == UnitType::SpecificEnergy || t == UnitType::SpecificEntropy || t == UnitType::SpecificHeat) return molarMass;
+        if (t == UnitType::Density) return isVolume ? molarMass : 1.0 / molarMass;
+        return 1.0;
+    };
+    // a `v=` input was inverted above: it is a molar density here
+    const double in1PerKg = 1.0 / molarFactor(type1, false), in2PerKg = 1.0 / molarFactor(type2, false);
+    val1 *= in1PerKg;
+    val2 *= in2PerKg;
+
     val1 = UnitConverter::toSI(val1, type1, 
         type1 == UnitType::Temperature ? units.temperature : 
         type1 == UnitType::Pressure ? units.pressure :
@@ -2667,10 +2711,14 @@ ADValue ExpressionEvaluator::evaluateCoolPropFunction(const FunctionCall& func) 
             dResult_dFraction *= -invDensity2;
         }
         
+        // Molar basis: scale the result per kmol
+        const double outMolar = molarFactor(outputInfo.unitType, lowerFuncName == "volume");
+        result *= outMolar;
+
         // Apply unit scale factors to derivatives
-        double outScale = getScale(outputInfo.unitType, unitStringFor(outputInfo.unitType), false);
-        double in1Scale = getScale(type1, unitStringFor(type1), true);
-        double in2Scale = getScale(type2, unitStringFor(type2), true);
+        double outScale = getScale(outputInfo.unitType, unitStringFor(outputInfo.unitType), false) * outMolar;
+        double in1Scale = getScale(type1, unitStringFor(type1), true) * in1PerKg;
+        double in2Scale = getScale(type2, unitStringFor(type2), true) * in2PerKg;
         dResult_dInput1 *= outScale * in1Scale;
         dResult_dInput2 *= outScale * in2Scale;
         dResult_dFraction *= outScale;

@@ -550,7 +550,7 @@ TEST_CASE("CS-BUG-SINGLE-INPUT-PAIR: user-supplied pressures are still checked",
 
 TEST_CASE("CS-GAP-UNITSYSTEM-FUNC: unit-system guards of EES library routines", "[library-gaps][unitsystem]") {
     // The guards of the ULiege combustion library (CombCmHn_SI_PNG2003_V2.LIB), uncommented:
-    // CoolSolve works in degrees Celsius on a mass basis, so neither guard fires.
+    // With the default units (degrees Celsius, mass basis) neither guard fires.
     auto run = runModel(R"(
 FUNCTION g(x)
   IF (unitsystem('K')=1)  THEN CALL error('Please, set C for temperature units!')
@@ -2932,7 +2932,7 @@ $ENDIF
 }
 
 TEST_CASE("CS-GAP-IF-DIRECTIVE: UNITSYSTEM and INTEGRALTABLE conditions", "[library-gaps][if-directive]") {
-    // CoolSolve: SI, mass basis, degrees, C, Pa, J (as the UNITSYSTEM() function)
+    // The default units: SI, mass basis, degrees, C, Pa, J (as the UNITSYSTEM() function)
     auto run = runModel(R"(
 $IF UNITSYSTEM('SI')
 u1 = 1
@@ -20458,12 +20458,9 @@ u_Molar = unitsystem('Molar')
 
 TEST_CASE("CS-GAP-UNITSYSTEM: the settings CoolSolve does not support are named in a warning",
           "[library-gaps][unitsystem]") {
-    CHECK(unitSystemWarningOf("$UnitSystem SI Molar Deg Pa C J\nx = 1\n") ==
-          "1: " + unitSystemMessage("SI Molar Deg Pa C J", "CoolSolve does not support Molar (CoolSolve works on a mass basis)",
-                                    "SI Mass Deg Pa C J"));
-    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Rad Pa C J\nx = 1\n") ==
-          "1: " + unitSystemMessage("SI Mass Rad Pa C J", "CoolSolve does not support Rad (angles are read in degrees)",
-                                    "SI Mass Deg Pa C J"));
+    // Molar and Rad are supported: no warning
+    CHECK(unitSystemWarningOf("$UnitSystem SI Molar Deg Pa C J\nx = 1\n") == "");
+    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Rad Pa C J\nx = 1\n") == "");
     // Eng: the temperature and pressure settings are applied, Eng and Btu are not
     CHECK(unitSystemWarningOf("$UnitSystem Eng Mass Deg F psia Btu\nx = 1\n") ==
           "1: " + unitSystemMessage("Eng Mass Deg F psia Btu",
@@ -20477,9 +20474,9 @@ TEST_CASE("CS-GAP-UNITSYSTEM: the settings CoolSolve does not support are named 
           "1: " + unitSystemMessage("SI Mass Deg kPa C kJ furlong", "'furlong' is not a unit setting CoolSolve knows",
                                     "SI Mass Deg kPa C kJ"));
     // a warning is not an error: the model is solved in the units that are supported
-    auto run = runModel("$UnitSystem SI Molar Deg kPa C kJ\nh = enthalpy(Water, T=25, P=100)\n");
+    auto run = runModel("$UnitSystem SI Mass Deg kPa C kJ kcal\nh = enthalpy(Water, T=25, P=100)\n");
     REQUIRE(run.solveOk);
-    CHECK(anyContains(run.warnings, "CoolSolve does not support Molar"));
+    CHECK(anyContains(run.warnings, "CoolSolve does not support kcal"));
     CHECK_THAT(run["h"], WithinRel(CoolProp::PropsSI("H", "T", 298.15, "P", 1e5, "Water") / 1000, 1e-9));
 }
 
@@ -20552,6 +20549,101 @@ TEST_CASE("CS-GAP-UNIT-LABEL: a unit annotation labels the variable it sets", "[
     CHECK(run.units.at("T3") == "C");   // the annotation is kept over the inferred K (a label: no conversion)
     CHECK_THAT(run["T1"], WithinAbs(298.0, 1e-12));
     CHECK_THAT(run["c"], WithinAbs(299.0, 1e-12));
+}
+
+TEST_CASE("CS-GAP-UNITSYSTEM-MOLAR: the specific properties per kmol", "[library-gaps][unitsystem]") {
+    const auto run = runModel(R"($UnitSystem SI Molar Deg kPa K kJ
+h = enthalpy(Water, T=400, P=100)
+s = entropy(Water, T=400, P=100)
+u = intenergy(Water, T=400, P=100)
+cp = cp(N2, T=300, P=100)
+rho = density(Water, T=400, P=100)
+v = volume(Water, T=400, P=100)
+T_h = temperature(Water, h=h, P=100)
+T_v = temperature(Water, v=v, P=100)
+M = molarmass(Water)
+LHV = LowerHeatingValue(CH4)
+)");
+    INFO(run.message);
+    REQUIRE(run.solveOk);
+    CHECK(run.verified);
+    const double m = CoolProp::PropsSI("M", "T", 300, "P", 1e5, "Water") * 1000;   // kg/kmol
+    CHECK_THAT(run["h"], WithinRel(CoolProp::PropsSI("H", "T", 400, "P", 1e5, "Water") / 1000 * m, 1e-9));
+    CHECK_THAT(run["s"], WithinRel(CoolProp::PropsSI("S", "T", 400, "P", 1e5, "Water") / 1000 * m, 1e-9));
+    CHECK_THAT(run["u"], WithinRel(CoolProp::PropsSI("U", "T", 400, "P", 1e5, "Water") / 1000 * m, 1e-9));
+    CHECK_THAT(run["rho"], WithinRel(CoolProp::PropsSI("D", "T", 400, "P", 1e5, "Water") / m, 1e-9));   // kmol/m^3
+    CHECK_THAT(run["v"], WithinRel(m / CoolProp::PropsSI("D", "T", 400, "P", 1e5, "Water"), 1e-9));     // m^3/kmol
+    CHECK_THAT(run["T_h"], WithinRel(400.0, 1e-8));   // an input per kmol
+    CHECK_THAT(run["T_v"], WithinRel(400.0, 1e-8));
+    CHECK_THAT(run["M"], WithinRel(m, 1e-12));        // the molar mass is the same on both bases
+    CHECK_THAT(run["cp"], WithinRel(29.13, 2e-3));    // N2, kJ/kmol-K
+    CHECK_THAT(run["LHV"], WithinRel(802562.0, 1e-3));   // kJ/kmol of CH4
+    CHECK(run.units.at("h") == "kJ/kmol");
+    CHECK(run.units.at("s") == "kJ/kmol-K");
+    CHECK(run.units.at("rho") == "kmol/m^3");
+    CHECK(run.units.at("v") == "m^3/kmol");
+}
+
+TEST_CASE("CS-GAP-UNITSYSTEM-MOLAR: the combustion entropy balance without molar masses", "[library-gaps][unitsystem]") {
+    const std::string balance =
+        "S_r = M1*entropy(C3H8,T=T_r,P=P_r)+10*M2*entropy(O2,T=T_r,P=P_r*.21)+37.6*M3*entropy(N2,T=T_r,P=P_r*.79)\n"
+        "S_p = 4*M4*entropy(H2O,T=T_p,P=P_p*4/49.6)+3*M5*entropy(CO2,T=T_p,P=P_p*3/49.6)+5*M2*entropy(O2,T=T_p,P=P_p*5/49.6)"
+        "+37.6*M3*entropy(N2,T=T_p,P=P_p*37.6/49.6)\nSig = S_p - S_r\nT_r = 298.15\nT_p = 1510\nP_r = 101.325\nP_p = P_r\n";
+    const std::string ones = "M1=1\nM2=1\nM3=1\nM4=1\nM5=1\n";
+    const std::string masses = "M1=molarmass(C3H8)\nM2=molarmass(O2)\nM3=molarmass(N2)\nM4=molarmass(H2O)\nM5=molarmass(CO2)\n";
+    const auto molar = runModel("$UnitSystem SI Molar Deg kPa K kJ\n" + balance + ones);
+    const auto mass = runModel("$UnitSystem SI Mass Deg kPa K kJ\n" + balance + masses);
+    INFO(molar.message);
+    REQUIRE(molar.solveOk);
+    REQUIRE(mass.solveOk);
+    CHECK_THAT(molar["Sig"], WithinRel(mass["Sig"], 1e-10));
+    CHECK_THAT(molar["Sig"], WithinRel(2882.4, 1e-3));   // kJ/K per kmol of propane (ideal-gas tables: 2882)
+}
+
+TEST_CASE("CS-GAP-UNITSYSTEM-MOLAR: guesses per kmol, and the fluids without one molar mass", "[library-gaps][unitsystem]") {
+    // T from h per kmol: the guess of h is per kmol too
+    const auto run = runModel("$UnitSystem SI Molar Deg kPa K kJ\nP = 500\nh = 5400\nh = enthalpy(Water, T=T, P=P)\n");
+    INFO(run.message);
+    REQUIRE(run.solveOk);
+    const double m = CoolProp::PropsSI("M", "T", 300, "P", 1e5, "Water") * 1000;
+    CHECK_THAT(run["T"], WithinRel(CoolProp::PropsSI("T", "H", 5400e3 / m, "P", 5e5, "Water"), 1e-8));
+    // humid air, NH3H2O and the incompressibles have no molar basis: an error that says so
+    const auto air = runModel("$UnitSystem SI Molar Deg kPa K kJ\nw = humrat(AirH2O, T=300, P=100, R=0.5)\n");
+    CHECK_FALSE(air.solveOk);
+    CHECK(air.message.find("molar basis") != std::string::npos);
+    const auto incomp = runModel("$UnitSystem SI Molar Deg kPa K kJ\nc = cp('INCOMP::MEG', 30, T=300, P=100)\n");
+    CHECK_FALSE(incomp.solveOk);
+    CHECK(incomp.message.find("molar basis") != std::string::npos);
+    // UNITSYSTEM() follows the basis
+    const auto u = runModel("$UnitSystem SI Molar Deg Pa C J\nu_molar = unitsystem('Molar')\nu_mass = unitsystem('Mass')\n");
+    REQUIRE(u.solveOk);
+    CHECK(u["u_molar"] == 1.0);
+    CHECK(u["u_mass"] == 0.0);
+}
+
+TEST_CASE("CS-GAP-UNITSYSTEM-RAD: the trigonometric functions in radians", "[library-gaps][unitsystem]") {
+    const std::string body = "a = sin(x)\nb = arctan(1)\nc = cos(y)\nd = atan2(1, 1)\ne = arcsin(1)\nx = 30\ny = 60\n"
+                             "u_rad = unitsystem('Rad')\n";
+    const auto rad = runModel("$UnitSystem SI Mass Rad Pa C J\n" + body);
+    const auto deg = runModel(body);
+    REQUIRE(rad.solveOk);
+    REQUIRE(deg.solveOk);
+    const double pi = 3.14159265358979323846;
+    CHECK_THAT(rad["a"], WithinRel(std::sin(30.0), 1e-12));
+    CHECK_THAT(rad["b"], WithinRel(pi / 4, 1e-12));
+    CHECK_THAT(rad["c"], WithinRel(std::cos(60.0), 1e-12));
+    CHECK_THAT(rad["d"], WithinRel(pi / 4, 1e-12));
+    CHECK_THAT(rad["e"], WithinRel(pi / 2, 1e-12));
+    CHECK(rad["u_rad"] == 1.0);
+    // the default stays degrees
+    CHECK_THAT(deg["a"], WithinRel(0.5, 1e-12));
+    CHECK_THAT(deg["b"], WithinRel(45.0, 1e-12));
+    CHECK_THAT(deg["d"], WithinRel(45.0, 1e-12));
+    CHECK(deg["u_rad"] == 0.0);
+    // an implicit equation is solved with the derivatives in radians
+    const auto inv = runModel("$UnitSystem SI Mass Rad Pa C J\nsin(z) = 0.5\n", {}, "z = 0.4\n");
+    REQUIRE(inv.solveOk);
+    CHECK_THAT(inv["z"], WithinRel(pi / 6, 1e-9));
 }
 
 TEST_CASE("CS-GAP-UNITSYSTEM: what stays as before (negative tests)", "[library-gaps][unitsystem]") {

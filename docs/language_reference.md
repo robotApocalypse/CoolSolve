@@ -201,8 +201,8 @@ Parser-level directives begin with `$` and span a single line:
 
 #### `$UnitSystem`
 
-The directive sets the units of the model, as in EES. Temperature, pressure and energy can be
-chosen; the other units stay SI on a mass basis:
+The directive sets the units of the model, as in EES. Temperature, pressure, energy, the basis of
+the specific properties and the angle unit can be chosen; the other units stay SI:
 
 ```ees
 $UnitSystem SI Mass Deg kPa K kJ
@@ -215,7 +215,22 @@ s = entropy(Water, T=1510, P=101.325)    "T in K, s in kJ/kg-K"
 | temperature | `C`, `K`, `F`, `R`                            | `C`     |
 | pressure    | `Pa`, `kPa`, `bar`, `MPa`, `atm`, `psia`      | `Pa`    |
 | energy      | `J`, `kJ` (specific energy J/kg or kJ/kg, specific entropy and heat J/kg-K or kJ/kg-K) | `J` |
-| system, basis, angles | `SI`, `Mass`, `Deg` (always in use) | |
+| basis       | `Mass`, `Molar` (specific properties per kg or per kmol) | `Mass` |
+| angles      | `Deg`, `Rad` (`sin`, `cos`, `tan`, `arcsin`, `arccos`, `arctan`, `atan2`) | `Deg` |
+| system      | `SI` (always in use) | |
+
+**Molar basis.** With `Molar`, the property functions take and return enthalpy, internal energy,
+entropy, cp and cv per kmol (J/kmol, kJ/kmol-K, …), the density in kmol/m³ and the volume in m³/kmol,
+through the molar mass of the fluid; `molarmass()` stays in kg/kmol and `LowerHeatingValue` /
+`HigherHeatingValue` are per kmol of fuel. A combustion balance then needs no `molarmass()` factors:
+
+```ees
+$UnitSystem SI Molar Deg kPa K kJ
+S_r = entropy(C3H8,T=298.15,P=101.325) + 10*entropy(O2,T=298.15,P=101.325*0.21) + 37.6*entropy(N2,T=298.15,P=101.325*0.79)
+```
+
+Humid air (`AirH2O`), `NH3H2O` and the incompressibles have no single molar mass: a property call of
+these fluids is an error on a molar basis. `CALL NASA` is per kmol on either basis.
 
 - Every argument and result of the property functions (`T=`, `P=`, `h=`, `s=`, …), the guesses that
   CoolSolve makes for the unknown properties, the procedures of the property library (`CALL NASA`,
@@ -226,13 +241,13 @@ s = entropy(Water, T=1510, P=101.325)    "T in K, s in kJ/kg-K"
   A setting that is left out keeps its default (that of the `unitSystem` key of `coolsolve.conf`, else
   °C, Pa, J): `$UnitSystem kPa` changes only the pressure. When several directives are read, each
   applies its settings on top of the earlier ones.
-- `Eng`, `Molar`, `Rad`, `Btu` and `kcal` are not supported. The parser warns (`P010`, at the line
-  of the directive), names them with what CoolSolve does instead, and the model is solved in the
-  units it supports:
+- `Eng`, `Btu` and `kcal` are not supported. The parser warns (`P010`, at the line of the
+  directive), names them with what CoolSolve does instead, and the model is solved in the units it
+  supports:
 
 ```
-warning (line 1): $UnitSystem SI Molar Deg kPa C kJ: CoolSolve does not support Molar (CoolSolve works
-on a mass basis). The model is solved in SI Mass Deg kPa C kJ (docs/language_reference.md, $UnitSystem)
+warning (line 1): $UnitSystem SI Mass Deg kPa C kcal: CoolSolve does not support kcal (energies are read
+in J). The model is solved in SI Mass Deg kPa C J (docs/language_reference.md, $UnitSystem)
 ```
 
 - A word that is none of these settings is named in the same warning
@@ -594,7 +609,7 @@ END
 |:-----------------------------------|:--------------------------------------------|
 | `CONVERT('from', 'to')`            | Conversion factor so `1 [from] = factor [to]` |
 | `CONVERTTEMP('from', 'to', T)`     | Convert a temperature value between the scales `C`, `K`, `F`, `R` |
-| `UNITSYSTEM('setting')`            | 1 if the unit setting is in use, 0 otherwise (`'SI'`, `'Eng'`, `'Mass'`, `'Molar'`, `'Deg'`, `'Rad'`, `'C'`, `'K'`, `'F'`, `'R'`, `'Pa'`, `'kPa'`, `'bar'`, `'MPa'`, `'psia'`, `'atm'`, `'J'`, `'kJ'`, `'Btu'`, `'kcal'`) — CoolSolve always answers 1 for `SI`, `Mass`, `Deg`, and for the temperature, pressure and energy of the model (`C`, `Pa`, `J` by default) |
+| `UNITSYSTEM('setting')`            | 1 if the unit setting is in use, 0 otherwise (`'SI'`, `'Eng'`, `'Mass'`, `'Molar'`, `'Deg'`, `'Rad'`, `'C'`, `'K'`, `'F'`, `'R'`, `'Pa'`, `'kPa'`, `'bar'`, `'MPa'`, `'psia'`, `'atm'`, `'J'`, `'kJ'`, `'Btu'`, `'kcal'`) — CoolSolve always answers 1 for `SI`, and for the basis, angles, temperature, pressure and energy of the model (`Mass`, `Deg`, `C`, `Pa`, `J` by default) |
 
 `UNITSYSTEM` lets EES library routines check the unit settings they were
 written for. It reports the units of the model: the defaults, or those of its

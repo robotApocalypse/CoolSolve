@@ -1,0 +1,2965 @@
+From e99e7f70c2a44edc3747c5d3c5eff8ae24576883 Mon Sep 17 00:00:00 2001
+From: Kiowa_Wells <kiowa@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:41:02 -0500
+Subject: [PATCH 1/5] Make $UnitSystem select temperature, pressure and energy
+ units
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+CoolSolve read $UnitSystem only to warn that its units were fixed (C, Pa, J).
+The directive now sets the units the model is solved in:
+
+- temperature C, K, F, R; pressure Pa, kPa, bar, MPa, atm, psia; energy J, kJ
+  (specific energy, entropy and heat follow: J/kg or kJ/kg, ...)
+- property inputs and outputs, initial guesses, UNITSYSTEM(), $IF UNITSYSTEM,
+  and the constants R# and Po# follow the model's units (To# stays 298.15 K)
+- new coolsolve.conf key `unitSystem = K kPa kJ`: default units of a folder;
+  a model's own directive is applied on top of it
+- unsupported settings still get the P010 warning, naming what is used instead
+- `--diagram` refuses a model that is not in the default units (the diagrams
+  read the solution in C, Pa, J)
+
+Tests: tests/test_library_gaps.cpp [unitsystem]. Docs: language_reference.md
+($UnitSystem), ees_import.md §6, debugging_models.md, README.md.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01WX2YCTRQNLmSiHrJ46DYo7
+---
+ README.md                              |   2 +-
+ docs/debugging_models.md               |   5 +-
+ docs/ees_import.md                     |  24 +-
+ docs/language_reference.md             |  90 ++++---
+ examples/coolsolve.conf                |   6 +
+ include/coolsolve/constants.h          |   6 +
+ include/coolsolve/parser.h             |   8 +
+ include/coolsolve/runner.h             |   2 +
+ include/coolsolve/units.h              |  22 +-
+ include/coolsolve/variable_inference.h |   9 +-
+ main.cpp                               |   9 +-
+ src/constants.cpp                      |   7 +
+ src/evaluator.cpp                      |   2 +-
+ src/integral/integral_solver.cpp       |   2 +-
+ src/parser.cpp                         |  54 ++--
+ src/runner.cpp                         |  13 +-
+ src/server.cpp                         |  11 +-
+ src/solver.cpp                         |   9 +
+ src/units.cpp                          |  49 ++++
+ src/user_hints.cpp                     |   2 +-
+ src/variable_inference.cpp             |  17 +-
+ tests/test_evaluator.cpp               |   4 +-
+ tests/test_examples.cpp                |   2 +-
+ tests/test_library_gaps.cpp            | 329 +++++++++++++++----------
+ tests/test_library_regression.cpp      |   2 +-
+ 25 files changed, 455 insertions(+), 231 deletions(-)
+
+diff --git a/README.md b/README.md
+index 32868bb..ad1e928 100644
+--- a/README.md
++++ b/README.md
+@@ -611,7 +611,7 @@ h = enthalpy('Water', T=T_in, P=P)
+ s = entropy('Water', T=T_in, P=P)
+ ```
+ 
+-CoolSolve parses these 4 equations, identifies the variable-equation structure, and evaluates the thermodynamic properties using CoolProp. Temperatures are written in **°C** in the model — CoolSolve's unit system is fixed (it cannot be changed through `coolsolve.conf`) and the conversion `°C → K` required by CoolProp's SI interface is performed automatically behind the scenes.
++CoolSolve parses these 4 equations, identifies the variable-equation structure, and evaluates the thermodynamic properties using CoolProp. Temperatures are written in **°C** in the model — the default unit system of CoolSolve (SI, °C, Pa, J) — and the conversion `°C → K` required by CoolProp's SI interface is performed automatically behind the scenes. A model selects other units with EES's `$UnitSystem` directive (`$UnitSystem SI Mass Deg kPa K kJ`), a folder with the `unitSystem` key of `coolsolve.conf` (see [Language Reference, `$UnitSystem`](docs/language_reference.md#unitsystem)).
+ 
+ For the full language syntax, built-in functions, and CoolProp integration details, see the [Language Reference](docs/language_reference.md).
+ 
+diff --git a/docs/debugging_models.md b/docs/debugging_models.md
+index 3d64824..71573e8 100644
+--- a/docs/debugging_models.md
++++ b/docs/debugging_models.md
+@@ -167,8 +167,9 @@ Use `equations.md` and `report.md` to see which variables appear in the largest
+ 
+ ### Unit Mismatches (CoolProp)
+ 
+-- **Temperatures are in °C, never K.** CoolSolve's unit system is fixed (see
+-  the warning at the top of the [Language Reference](language_reference.md)):
++- **Temperatures are in °C, never K** — unless the model selects K with
++  `$UnitSystem` (see the [Language Reference](language_reference.md#unitsystem)).
++  With the default units
+   every `T=...` argument and every value returned by `temperature(...)`,
+   `t_sat(...)`, `T_CRIT`, … is in degrees Celsius. CoolProp works internally
+   in Kelvin; the `°C ↔ K` conversion is performed automatically by CoolSolve.
+diff --git a/docs/ees_import.md b/docs/ees_import.md
+index 57d8330..52020ca 100644
+--- a/docs/ees_import.md
++++ b/docs/ees_import.md
+@@ -53,7 +53,7 @@ tests them on small synthetic files (`python3 tests/test_ees_tools.py`).
+ | Content | Where EES keeps it | Extracted by `ees_extract.py` | CoolSolve counterpart |
+ |---------|-------------------|:---:|---|
+ | Equations window | Binary file, plain Windows-1252 text or RTF ("formatted equations") | ✅ all versions | `<model>.eescode` |
+-| Unit system (SI/Eng, mass/molar, °C/K, kPa/bar/Pa, deg/rad, J/kJ) | Bytes following the equations | ✅ EES 7–10 (older files: partially) | Fixed: SI, mass, °C, Pa, J, degrees (§6) |
++| Unit system (SI/Eng, mass/molar, °C/K, kPa/bar/Pa, deg/rad, J/kJ) | Bytes following the equations | ✅ EES 7–10 (older files: partially) | °C/K/F/R, Pa…psia, J/kJ follow `$UnitSystem`; SI, mass, degrees fixed (§6) |
+ | Variable information: stored value, guess, lower/upper bounds, units | Fixed-size records | ✅ EES 7–10 (EES 6: best effort) | `<model>.initials` (guesses only; bounds unsupported) |
+ | Embedded Lookup tables | Grid of columns (name, units, values) | ✅ | `<model>-<table>.csv` |
+ | Parametric tables | Same grid structure, string columns allowed | ✅ | No file equivalent (GUI parametric studies) — kept as reference results |
+@@ -204,20 +204,24 @@ stale record than a CoolSolve error.
+ 
+ ## 6. Unit system — manual conversion
+ 
+-CoolSolve's unit system is fixed: **SI, mass basis, °C, Pa, J, degrees for
++CoolSolve's default unit system is **SI, mass basis, °C, Pa, J, degrees for
+ trigonometric functions** — the EES setting `$UnitSystem SI MASS DEG PA C J`.
++The `$UnitSystem` directive selects other temperature (C, K, F, R), pressure
++(Pa, kPa, bar, MPa, atm, psia) and energy (J, kJ) units
++([Language Reference](language_reference.md#unitsystem)); `Eng`, `Molar`,
++`Rad`, `Btu` and `kcal` are not supported.
+ The extractor decodes the unit settings stored in the EES file and writes them
+ as a `$UnitSystem` line at the top of the extracted `.eescode`, so that the
+ units of the original are explicit. In the ULiège collection, 288 of the 540
+ EES files already use SI-C-Pa-J; the others use kPa/kJ, K, bar or molar units,
+ and some the RAD trigonometric setting.
+ 
+-> **Rule: when the EES model uses another unit system, the whole model is
+-> converted by hand, equation by equation, by the person doing the import.**
+-> Do not rely on the `$UnitSystem` directive (CoolSolve ignores it: a kPa/kJ
+-> model would give wrong results; the parser only warns, `P010` with the line of
+-> the directive, when the directive differs from `SI MASS DEG PA C J`, and a
+-> model with no directive gets no warning at all), do not scale results
++> **Rule for the library: when the EES model uses another unit system, the whole
++> model is converted by hand, equation by equation, by the person doing the import**,
++> so that every library model reads the same way. (A model of your own in kPa/kJ,
++> K, bar, … runs as it is with its `$UnitSystem` line; a molar, English or radian
++> model must be converted, the parser warns, `P010`, about those settings.)
++> Do not scale results
+ > automatically, and do not wrap property calls in conversion factors: the
+ > converted model must read naturally in SI-°C-Pa-J, like any other library
+ > model. Every converted value and every modified equation is checked by hand
+@@ -287,8 +291,8 @@ FUNCTIONs and PROCEDUREs:
+    guesses with a simplified model
+    ([Debugging Models §5](debugging_models.md#step-5-break-the-loop-simplified-model)).
+ 10. Replace the `$UnitSystem` line by `$UnitSystem SI MASS DEG PA C J` (the
+-    `P010` warning of the unconverted file, *"CoolSolve's units are fixed …"*,
+-    must be gone when the model is run).
++    a library model reads in SI-°C-Pa-J; a `P010` warning, *"CoolSolve does not
++    support …"*, must not remain when the model is run).
+ 11. Log the conversion in the README: the converted inputs, the modified
+     equations and the constants found.
+ 
+diff --git a/docs/language_reference.md b/docs/language_reference.md
+index ef434a5..72e4341 100644
+--- a/docs/language_reference.md
++++ b/docs/language_reference.md
+@@ -4,12 +4,15 @@ This page describes the CoolSolve language — an EES-compatible subset with
+ thermodynamic property functions backed by CoolProp. Only features that are
+ currently implemented and covered by tests are documented here.
+ 
+-> **⚠ Unit system (fixed).** In its current state, **the unit system of
+-> CoolSolve cannot be changed.** Temperature is always in **°C**, pressure in
+-> **Pa**, energy in **J**, etc. (see `include/coolsolve/units.h`). CoolProp
+-> works internally in SI (K), so values are converted `°C → K` on the way in
+-> and `K → °C` on the way out — this is transparent to the model. **Never use
+-> Kelvin values for `T=...` arguments** or you will be ~273 °C off.
++> **Unit system.** By default temperature is in **°C**, pressure in **Pa** and
++> energy in **J** (SI, mass basis, degrees; see `include/coolsolve/units.h`).
++> A model selects other units with the
++> [`$UnitSystem`](#unitsystem) directive, as in EES (`$UnitSystem SI Mass Deg
++> kPa K kJ`), and a folder with the `unitSystem` key of `coolsolve.conf`.
++> CoolProp works internally in SI (K, Pa, J/kg), so values are converted on
++> the way in and out — this is transparent to the model. With the default
++> units, **never use Kelvin values for `T=...` arguments** or you will be
++> ~273 °C off.
+ 
+ ---
+ 
+@@ -112,8 +115,8 @@ T_1 = 25  "[°C]"
+ ```
+ 
+ The annotation is purely informational — it is **not** used to convert the
+-value. The unit system is fixed (temperature in °C, pressure in Pa, energy in
+-J, …); see the warning at the top of this page.
++value. Values are read in the unit system of the model (°C, Pa, J by default,
++or those of [`$UnitSystem`](#unitsystem)).
+ 
+ A **numeric literal**, a **parenthesised group**, a **function call** or an
+ **array element** inside an expression, a function call or the value of a named
+@@ -198,35 +201,52 @@ Parser-level directives begin with `$` and span a single line:
+ 
+ #### `$UnitSystem`
+ 
+-CoolSolve's units are fixed: **SI, mass basis, degrees, Pa, °C, J**, whatever the
+-directive says. A model written for another setting (kPa, bar, MPa, kJ, K, molar, radians,
+-English units) would therefore be read in the fixed units, with wrong results and no other
+-sign, so the parser warns (`P010`, at the line of the directive) when the settings of a
+-`$UnitSystem` directive differ from them, and names what CoolSolve uses instead:
++The directive sets the units of the model, as in EES. Temperature, pressure and energy can be
++chosen; the other units stay SI on a mass basis:
+ 
+ ```ees
+-$UnitSystem SI Mass Deg kPa C kJ
+-P = 100                          "read as 100 Pa"
++$UnitSystem SI Mass Deg kPa K kJ
++P = 100                                  "100 kPa"
++s = entropy(Water, T=1510, P=101.325)    "T in K, s in kJ/kg-K"
+ ```
+ 
++| Setting     | Values CoolSolve supports                     | Default |
++|:------------|:----------------------------------------------|:--------|
++| temperature | `C`, `K`, `F`, `R`                            | `C`     |
++| pressure    | `Pa`, `kPa`, `bar`, `MPa`, `atm`, `psia`      | `Pa`    |
++| energy      | `J`, `kJ` (specific energy J/kg or kJ/kg, specific entropy and heat J/kg-K or kJ/kg-K) | `J` |
++| system, basis, angles | `SI`, `Mass`, `Deg` (always in use) | |
++
++- Every argument and result of the property functions (`T=`, `P=`, `h=`, `s=`, …), the guesses that
++  CoolSolve makes for the unknown properties, the procedures of the property library (`CALL NASA`,
++  `CALL CHEM_EQUIL`, `CALL NH3H2O`, `CALL psychprops`, …), `UNITSYSTEM('XX')` and `$IF UNITSYSTEM('XX')`
++  follow the directive. So do the constants `R#` (J/kmol-K or kJ/kmol-K) and `Po#` (in the pressure
++  unit); `To#` stays 298.15 K.
++- The settings are those of the `UNITSYSTEM()` function, in any case, separated by blanks or commas.
++  A setting that is left out keeps its default (that of the `unitSystem` key of `coolsolve.conf`, else
++  °C, Pa, J): `$UnitSystem kPa` changes only the pressure. When several directives are read, each
++  applies its settings on top of the earlier ones.
++- `Eng`, `Molar`, `Rad`, `Btu` and `kcal` are not supported. The parser warns (`P010`, at the line
++  of the directive), names them with what CoolSolve does instead, and the model is solved in the
++  units it supports:
++
+ ```
+-warning (line 1): $UnitSystem SI Mass Deg kPa C kJ: CoolSolve's units are fixed (SI, mass basis,
+-degrees, Pa, °C, J) and the directive does not change them: this model asks for kPa (pressures
+-are read in Pa), kJ (energies are read in J). Convert the model to SI-C-Pa-J (docs/ees_import.md §6)
++warning (line 1): $UnitSystem SI Molar Deg kPa C kJ: CoolSolve does not support Molar (CoolSolve works
++on a mass basis). The model is solved in SI Mass Deg kPa C kJ (docs/language_reference.md, $UnitSystem)
+ ```
+ 
+-- The settings are those of the `UNITSYSTEM()` function, in any case: `SI`/`Eng`, `Mass`/`Molar`,
+-  `Deg`/`Rad`, `C`/`K`/`F`/`R`, `Pa`/`kPa`/`bar`/`MPa`/`psia`/`atm`, `J`/`kJ`/`Btu`/`kcal`
+-  (separated by blanks or commas). `SI Mass Deg Pa C J`, or any part of it, gives no warning.
+ - A word that is none of these settings is named in the same warning
+   (`'furlong' is not a unit setting CoolSolve knows`); it is not an error.
+-- There is one warning per `$UnitSystem` line that differs. A directive in a comment or in a
+-  removed `$IF` branch is not read.
+-- The warning does not change the solve: the model is solved in the fixed units. `UNITSYSTEM('kPa')`
+-  and `$IF UNITSYSTEM('kPa')` stay false, `UNITSYSTEM('Pa')` stays true, whatever the directive says.
++- A directive in a comment or in a removed `$IF` branch is not read.
++- The thermodynamic diagrams read the solution in the default units: `coolsolve --diagram` refuses a
++  model in other units.
++
++**For a whole folder**, the `unitSystem` key of `coolsolve.conf` gives the units of the models
++that have no directive (and those a directive starts from):
+ 
+-To use such a model, convert it by hand
+-([EES import §6](ees_import.md#6-unit-system--manual-conversion)).
++```
++unitSystem = K kPa kJ
++```
+ 
+ #### `$CONSTANT`
+ 
+@@ -574,12 +594,13 @@ END
+ |:-----------------------------------|:--------------------------------------------|
+ | `CONVERT('from', 'to')`            | Conversion factor so `1 [from] = factor [to]` |
+ | `CONVERTTEMP('from', 'to', T)`     | Convert a temperature value between the scales `C`, `K`, `F`, `R` |
+-| `UNITSYSTEM('setting')`            | 1 if the unit setting is in use, 0 otherwise (`'SI'`, `'Eng'`, `'Mass'`, `'Molar'`, `'Deg'`, `'Rad'`, `'C'`, `'K'`, `'F'`, `'R'`, `'Pa'`, `'kPa'`, `'bar'`, `'MPa'`, `'psia'`, `'atm'`, `'J'`, `'kJ'`, `'Btu'`, `'kcal'`) — CoolSolve always answers 1 for `SI`, `Mass`, `Deg`, `C`, `Pa` and `J` |
++| `UNITSYSTEM('setting')`            | 1 if the unit setting is in use, 0 otherwise (`'SI'`, `'Eng'`, `'Mass'`, `'Molar'`, `'Deg'`, `'Rad'`, `'C'`, `'K'`, `'F'`, `'R'`, `'Pa'`, `'kPa'`, `'bar'`, `'MPa'`, `'psia'`, `'atm'`, `'J'`, `'kJ'`, `'Btu'`, `'kcal'`) — CoolSolve always answers 1 for `SI`, `Mass`, `Deg`, and for the temperature, pressure and energy of the model (`C`, `Pa`, `J` by default) |
+ 
+ `UNITSYSTEM` lets EES library routines check the unit settings they were
+-written for; in CoolSolve such a guard never fires (the unit system is fixed).
+-It reports the fixed units whatever a `$UnitSystem` directive of the file says (that
+-directive only gets a warning, see *Directives*). An unknown setting name is an error.
++written for. It reports the units of the model: the defaults, or those of its
++`$UnitSystem` directive (see *Directives*), so a guard such as
++`IF (unitsystem('K')=1) THEN CALL error(...)` fires in a model in K, as in EES.
++An unknown setting name is an error.
+ 
+ **`CONVERT` unit strings.** The units are strings (`CONVERT('lbm/hr', 'kg/s')`) or, as in EES, unit
+ names written without quotes (`CONVERT(lbm/hr, kg/s)`, see below). A unit string is a product of unit
+@@ -654,13 +675,14 @@ h_1 = enthalpy('Water', T=T_1, P=P_1)
+ rho = density('R134a', T=10, P=500e3)
+ ```
+ 
+-Inputs and outputs follow the **fixed unit system** of CoolSolve:
++Inputs and outputs follow the **unit system of the model**: by default
+ temperature is in **°C** (never K), pressure in Pa, energy in J/kg, entropy in
+-J/(kg·K). See the warning at the top of this page.
++J/(kg·K). A model in another unit system ([`$UnitSystem`](#unitsystem)) reads
++and writes them in its own units (K, kPa, kJ/kg, kJ/(kg·K), …).
+ 
+ ### Standard properties
+ 
+-| Function                             | Result (CoolSolve units)   |
++| Function                             | Result (default units)     |
+ |:-------------------------------------|:---------------------------|
+ | `temperature` / `T`                  | °C                         |
+ | `pressure` / `P`                     | Pa                         |
+diff --git a/examples/coolsolve.conf b/examples/coolsolve.conf
+index 7c5c804..01345e8 100644
+--- a/examples/coolsolve.conf
++++ b/examples/coolsolve.conf
+@@ -16,6 +16,12 @@
+ # multi-start; safety (timeout); CoolProp integration; LaTeX report; equation-based
+ # integration (INTEGRAL).
+ 
++# --- Unit system ---
++# Units of the models of this folder that have no $UnitSystem directive (and those a directive
++# starts from): the settings of $UnitSystem, temperature C, K, F or R, pressure Pa, kPa, bar, MPa,
++# atm or psia, energy J or kJ (default: SI Mass Deg Pa C J). Example: unitSystem = K kPa kJ
++# unitSystem = SI Mass Deg Pa C J
++
+ # --- Main iteration ---
+ # Maximum Newton iterations per block (default: 100)
+ maxIterations = 100
+diff --git a/include/coolsolve/constants.h b/include/coolsolve/constants.h
+index d31aa84..e2a367f 100644
+--- a/include/coolsolve/constants.h
++++ b/include/coolsolve/constants.h
+@@ -4,6 +4,8 @@
+ #include <map>
+ #include <optional>
+ 
++#include "coolsolve/units.h"
++
+ namespace coolsolve {
+ 
+ struct ConstantInfo {
+@@ -19,6 +21,10 @@ public:
+     
+     // Get the value of a constant (returns 0.0 if not found)
+     static double getValue(const std::string& name);
++
++    /// The value of a constant in the model's units: R# per kmol-K in the energy unit, Po# in the pressure
++    /// unit; the others (To# included) do not depend on units. Returns 0.0 if not found.
++    static double getValue(const std::string& name, const UnitSystem& units);
+     
+     // Get full info for a constant
+     static std::optional<ConstantInfo> getInfo(const std::string& name);
+diff --git a/include/coolsolve/parser.h b/include/coolsolve/parser.h
+index 2958a57..fae2d85 100644
+--- a/include/coolsolve/parser.h
++++ b/include/coolsolve/parser.h
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include "coolsolve/units.h"
++
+ #include "ast.h"
+ #include "diagnostic.h"
+ #include "include_resolver.h"
+@@ -58,6 +60,9 @@ struct ParseResult {
+     DiagnosticCollector diagnostics;
+     std::vector<ConditionalDirectiveInfo> conditionalDirectives;  ///< Every `$IF`/`$IFNOT`, in file order.
+     std::vector<IncludeInfo> includes;   ///< Every file read by `$INCLUDE`, each before the files it includes.
++    /// The model's units: the defaults (setDefaultUnits) with its `$UnitSystem` directive applied.
++    UnitSystem unitSystem;
++    bool unitSystemDirective = false;    ///< The model has a `$UnitSystem` directive.
+     
+     // Statistics
+     int totalLines = 0;
+@@ -86,6 +91,9 @@ public:
+      * folder of the file and in the embedded library, and parse() in the embedded library only.
+      */
+     void setIncludeResolver(std::shared_ptr<const IncludeResolver> resolver);
++
++    /// The units a `$UnitSystem` directive starts from, and those of a model without one (default SI Mass Deg Pa C J).
++    void setDefaultUnits(const UnitSystem& units);
+     
+     // Get the last error message for debugging
+     std::string getLastError() const;
+diff --git a/include/coolsolve/runner.h b/include/coolsolve/runner.h
+index 6801e60..7c6ced4 100644
+--- a/include/coolsolve/runner.h
++++ b/include/coolsolve/runner.h
+@@ -46,6 +46,8 @@ public:
+     const StructuralAnalysisResult& getAnalysisResult() const { return analysisResult_; }
+     const SolveResult& getSolveResult() const { return solveResult_; }
+     const PipelineTiming& getTiming() const { return timing_; }
++    /// The options of the last run(), with the model's units in coolpropConfig.units.
++    const SolverOptions& getSolverOptions() const { return solverOptions_; }
+ 
+     /// True if the last run solved an equation-based dynamic (INTEGRAL) model.
+     bool hasIntegralResult() const { return integralResult_.success || integralModel_; }
+diff --git a/include/coolsolve/units.h b/include/coolsolve/units.h
+index c54aea6..2e5cd59 100644
+--- a/include/coolsolve/units.h
++++ b/include/coolsolve/units.h
+@@ -56,7 +56,7 @@ bool unitSettingActive(const std::string& setting, const UnitSystem& units);
+ /**
+  * @brief What CoolSolve does with a unit setting of EES that is not in use.
+  *
+- * Used to warn about a `$UnitSystem` directive, which CoolSolve ignores (its units are fixed).
++ * Used to warn about the settings of a `$UnitSystem` directive that CoolSolve does not support (applyUnitSetting).
+  * @return empty when `setting` is in use (`unitSettingActive`), else a phrase such as
+  *         `pressures are read in Pa` (for `kPa`, `bar`, ...), `energies are read in J`,
+  *         `temperatures are read in °C`, `angles are read in degrees`,
+@@ -65,6 +65,26 @@ bool unitSettingActive(const std::string& setting, const UnitSystem& units);
+  */
+ std::string unitSettingReplacement(const std::string& setting, const UnitSystem& units);
+ 
++/**
++ * @brief Applies one `$UnitSystem` setting (e.g. `kPa`) to `units`. Supported:
++ *  - temperature `C`, `K`, `F`, `R`; pressure `Pa`, `kPa`, `bar`, `MPa`, `atm`, `psia`; energy `J`, `kJ`;
++ *  - `SI`, `Mass`, `Deg` (always in use).
++ * @return false for an unsupported setting (`Eng`, `Molar`, `Rad`, `Btu`, `kcal`), leaving `units` unchanged.
++ * @throws std::runtime_error for an unknown setting, as unitSettingActive.
++ */
++bool applyUnitSetting(const std::string& setting, UnitSystem& units);
++
++/**
++ * @brief Applies every setting of `settings` (e.g. `SI Mass Deg kPa K kJ`) to `units`.
++ * @param unsupported optional: receives the unsupported settings, each with what is used instead.
++ * @param unknown optional: receives the words that are not unit settings.
++ */
++void applyUnitSettings(const std::string& settings, UnitSystem& units, std::string* unsupported = nullptr,
++                       std::string* unknown = nullptr);
++
++/// The settings of `units` written as a `$UnitSystem` directive would write them: `SI Mass Deg Pa C J`.
++std::string describeUnitSystem(const UnitSystem& units);
++
+ /**
+  * @brief Whether `name` is the symbol of a unit that `CONVERT` knows (K, C, kPa, bar, kJ, kg, m, s, kW, hp, lbf, ...).
+  *
+diff --git a/include/coolsolve/variable_inference.h b/include/coolsolve/variable_inference.h
+index 336fb99..67d32a3 100644
+--- a/include/coolsolve/variable_inference.h
++++ b/include/coolsolve/variable_inference.h
+@@ -1,12 +1,17 @@
+ #pragma once
+ #include "coolsolve/ir.h"
++#include "coolsolve/units.h"
+ #include <optional>
+ #include <string>
+ 
+ namespace coolsolve {
+ 
+-// Infers variable properties (fluid, type) from usage in thermodynamic function calls
+-void inferVariables(IR& ir);
++// Infers variable properties (fluid, type) from usage in thermodynamic function calls.
++// `units`: the model's units, given to the inferred variables and their guesses.
++void inferVariables(IR& ir, const UnitSystem& units = UnitSystem{});
++
++// Sets the main program's built-in constants (R#, Po#, ...) in `units`. Called by inferVariables.
++void setConstantValues(IR& ir, const UnitSystem& units);
+ 
+ // Calculates and sets initial values for variables without guesses
+ // Uses inferred properties to calculate values at T=25C, x=0
+diff --git a/main.cpp b/main.cpp
+index 4f8c3a3..467cf51 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -402,7 +402,7 @@ int main(int argc, char* argv[]) {
+     if (solveResult.success) {
+         auto checkResult = coolsolve::checkSolution(
+             ir, solveResult.variables, solveResult.stringVariables,
+-            options.coolpropConfig, 1e-3, &runner.getLookupTableStore());
++            runner.getSolverOptions().coolpropConfig, 1e-3, &runner.getLookupTableStore());
+         
+         if (!checkResult.allSatisfied) {
+             solutionValid = false;
+@@ -520,6 +520,13 @@ int main(int argc, char* argv[]) {
+             std::cerr << "Error: the diagram is not drawn: the model did not solve\n";
+             return 1;
+         }
++        // The diagrams read the solution in CoolSolve's default units (diagram/cycles.cpp)
++        const coolsolve::UnitSystem& modelUnits = runner.getSolverOptions().coolpropConfig.units;
++        if (coolsolve::describeUnitSystem(modelUnits) != coolsolve::describeUnitSystem(coolsolve::UnitSystem{})) {
++            std::cerr << "Error: the diagram is not drawn: diagrams need the default units (SI Mass Deg Pa C J), "
++                         "and this model is in " << coolsolve::describeUnitSystem(modelUnits) << "\n";
++            return 1;
++        }
+         try {
+             const coolsolve::diagram::SolutionValues solution(solveResult.variables.begin(), solveResult.variables.end());
+             for (const std::string& warning : coolsolve::diagram::writeDiagramFile(
+diff --git a/src/constants.cpp b/src/constants.cpp
+index fd1a79d..f6419bf 100644
+--- a/src/constants.cpp
++++ b/src/constants.cpp
+@@ -39,6 +39,13 @@ double Constants::getValue(const std::string& name) {
+     return 0.0;
+ }
+ 
++double Constants::getValue(const std::string& name, const UnitSystem& units) {
++    const double value = getValue(name);
++    if (name == "R#") return UnitConverter::fromSI(value, UnitType::Energy, units.energy);   // per kmol-K
++    if (name == "Po#") return UnitConverter::fromSI(value, UnitType::Pressure, units.pressure);
++    return value;
++}
++
+ std::optional<ConstantInfo> Constants::getInfo(const std::string& name) {
+     auto it = registry_.find(name);
+     if (it != registry_.end()) {
+diff --git a/src/evaluator.cpp b/src/evaluator.cpp
+index 9d49282..a8886e4 100644
+--- a/src/evaluator.cpp
++++ b/src/evaluator.cpp
+@@ -801,7 +801,7 @@ ADValue ExpressionEvaluator::getVariable(const std::string& name) const {
+     // would otherwise read it as an unset local (CS-BUG-PI-FUNCTION). The lookup above comes first: a
+     // body that sets a variable named like a constant (a local `c#`) keeps its own value, as before.
+     if (Constants::isConstant(name)) {
+-        return ADValue::constant(Constants::getValue(name), numVariables_);
++        return ADValue::constant(Constants::getValue(name, coolpropConfig_->units), numVariables_);
+     }
+ 
+     // If not found, use default value of 1.0 and record as missing
+diff --git a/src/integral/integral_solver.cpp b/src/integral/integral_solver.cpp
+index 0a646ac..3c29408 100644
+--- a/src/integral/integral_solver.cpp
++++ b/src/integral/integral_solver.cpp
+@@ -258,7 +258,7 @@ std::unique_ptr<IntegralSolver::ReducedSystem> IntegralSolver::buildReduced(
+     // Build the reduced IR, run inference/initialisation on it, then copy the user's
+     // guesses / loaded initials from the full IR.
+     sys->ir = std::make_unique<IR>(IR::fromAST(prog));
+-    inferVariables(*sys->ir);
++    inferVariables(*sys->ir, solverOpts_.coolpropConfig.units);
+     initializeVariables(*sys->ir);
+     for (const auto& [name, info] : sys->ir->getVariables()) {
+         (void)info;
+diff --git a/src/parser.cpp b/src/parser.cpp
+index c3d7668..a519f79 100644
+--- a/src/parser.cpp
++++ b/src/parser.cpp
+@@ -248,10 +248,13 @@ public:
+             for (const auto& entry : userConstants_) presetConstants_.insert(entry.first);
+             result = parsePass(source, filename, integralTableSeen_);
+         }
++        result.unitSystem = compileState_.units;
++        result.unitSystemDirective = unitSystemDirectiveSeen_;
+         return result;
+     }
+ 
+     std::string getLastError() const { return lastError_; }
++    void setDefaultUnits(const UnitSystem& units) { defaultUnits_ = units; }
+ 
+     // ------------------------------------------------------------------------
+     // $INCLUDE (CS-FEAT-IMPORT; include_resolver.h)
+@@ -448,9 +451,11 @@ private:
+     ParseResult parsePass(const std::string& source, const std::string& filename, bool integralTableAssumed) {
+         conditionalStack_.clear();
+         compileState_ = CompileTimeState{};
++        compileState_.units = defaultUnits_;
+         compileState_.integralTable = integralTableAssumed;
+         integralTableSeen_ = false;
+         integralTableTested_ = false;
++        unitSystemDirectiveSeen_ = false;
+         procedureNames_.clear();
+         userConstants_.clear();
+         imported_.clear();
+@@ -747,6 +752,8 @@ private:
+     };
+     std::vector<ConditionalFrame> conditionalStack_;
+     CompileTimeState compileState_;
++    UnitSystem defaultUnits_;              // see setDefaultUnits
++    bool unitSystemDirectiveSeen_ = false;
+     bool integralTableSeen_ = false;     // a kept $IntegralTable directive was parsed
+     bool integralTableTested_ = false;   // a condition asked for INTEGRALTABLE
+ 
+@@ -1211,7 +1218,7 @@ private:
+ 
+     void validateThermoUserPatterns(ParseResult& result) {
+         resetThermoInputHints();
+-        UnitSystem units;
++        const UnitSystem& units = compileState_.units;
+         std::set<std::string, CaseInsensitiveLess> fluidWarningsDone;
+ 
+         auto inspectThermoCall = [&](const FunctionCall& call, int line) {
+@@ -2218,7 +2225,7 @@ private:
+     std::optional<double> constantValue(const std::string& name) const {
+         const auto it = userConstants_.find(name);
+         if (it != userConstants_.end()) return it->second.value;
+-        if (Constants::isConstant(name)) return Constants::getValue(name);
++        if (Constants::isConstant(name)) return Constants::getValue(name, compileState_.units);
+         return std::nullopt;
+     }
+ 
+@@ -3154,28 +3161,18 @@ private:
+                (routineKind_ == "FUNCTION" ? " (and in each call)" : " (and in each CALL)");
+     }
+ 
+-    /// Text of the P010 warning for the settings of a `$UnitSystem` directive (`SI Mass Deg kPa C kJ`) that are
+-    /// not CoolSolve's fixed units, or "" when they all are (or when there is none).
+-    std::string unitSystemWarning(const std::string& settings) const {
+-        const UnitSystem fixedUnits;
+-        std::string asked, unknown;
+-        std::string words = settings;
+-        std::replace(words.begin(), words.end(), ',', ' ');
+-        std::istringstream in(words);
+-        for (std::string word; in >> word;) {
+-            try {
+-                const std::string replacement = unitSettingReplacement(word, fixedUnits);
+-                if (!replacement.empty()) asked += (asked.empty() ? "" : ", ") + word + " (" + replacement + ")";
+-            } catch (const std::runtime_error&) {
+-                unknown += (unknown.empty() ? "'" : ", '") + word + "' is not a unit setting CoolSolve knows";
+-            }
+-        }
+-        if (asked.empty() && unknown.empty()) return "";
+-        std::string clauses = asked.empty() ? "" : "this model asks for " + asked;
+-        if (!unknown.empty()) clauses += (clauses.empty() ? "" : "; ") + unknown;
+-        return "$UnitSystem " + settings + ": CoolSolve's units are fixed (SI, mass basis, degrees, " + fixedUnits.pressure +
+-               ", °" + fixedUnits.temperature + ", " + fixedUnits.energy + ") and the directive does not change them: " +
+-               clauses + ". Convert the model to SI-C-Pa-J (docs/ees_import.md §6)";
++    /// Applies a `$UnitSystem` directive to the model's units. Returns the P010 warning text for its
++    /// unsupported or unknown settings, or "" if there are none.
++    std::string applyUnitSystemDirective(const std::string& settings) {
++        unitSystemDirectiveSeen_ = true;
++        std::string unsupported, unknown;
++        applyUnitSettings(settings, compileState_.units, &unsupported, &unknown);
++        if (unsupported.empty() && unknown.empty()) return "";
++        std::string clauses = unsupported.empty() ? "" : "CoolSolve does not support " + unsupported;
++        if (!unknown.empty())
++            clauses += (clauses.empty() ? "" : "; ") + unknown + (unknown.find(',') == std::string::npos ? " is not a unit setting" : " are not unit settings") + " CoolSolve knows";
++        return "$UnitSystem " + settings + ": " + clauses + ". The model is solved in " +
++               describeUnitSystem(compileState_.units) + " (docs/language_reference.md, $UnitSystem)";
+     }
+ 
+     StmtPtr tryParseDirective(const std::string& line, int lineNum, DiagnosticCollector* diag = nullptr) {
+@@ -3222,10 +3219,9 @@ private:
+                            "configure integration via the 'integral*' keys in coolsolve.conf.",
+                            "parser", lineNum, 1);
+             }
+-            // $UnitSystem is ignored: CoolSolve's units are fixed, so a model in kPa, kJ, K, ... would be
+-            // read in Pa, J, °C silently (CS-GAP-UNITSYSTEM)
++            // $UnitSystem sets the model's units; unsupported settings get a warning (CS-GAP-UNITSYSTEM)
+             if (lower == "unitsystem") {
+-                const std::string message = unitSystemWarning(trim(removeInlineComments(content)));
++                const std::string message = applyUnitSystemDirective(trim(removeInlineComments(content)));
+                 if (!message.empty()) diag->push(DiagnosticSeverity::Warning, "P010", message, "parser", lineNum, 1);
+             }
+         }
+@@ -4698,6 +4694,10 @@ void EESParser::setIncludeResolver(std::shared_ptr<const IncludeResolver> resolv
+     pImpl->includeResolver_ = std::move(resolver);
+ }
+ 
++void EESParser::setDefaultUnits(const UnitSystem& units) {
++    pImpl->setDefaultUnits(units);
++}
++
+ std::string EESParser::getLastError() const {
+     return pImpl->getLastError();
+ }
+diff --git a/src/runner.cpp b/src/runner.cpp
+index 4bac8d1..e8be43d 100644
+--- a/src/runner.cpp
++++ b/src/runner.cpp
+@@ -75,7 +75,10 @@ bool CoolSolveRunner::run(const SolverOptions& options, bool enableTracing) {
+     auto t1 = std::chrono::high_resolution_clock::now();
+     EESParser parser;
+     if (includeResolver_) parser.setIncludeResolver(includeResolver_);
++    parser.setDefaultUnits(options.coolpropConfig.units);   // the unitSystem key of coolsolve.conf
+     parseResult_ = parser.parseFile(inputFile_);
++    // Solve in the model's own units ($UnitSystem)
++    solverOptions_.coolpropConfig.units = parseResult_.unitSystem;
+     auto t2 = std::chrono::high_resolution_clock::now();
+     timing_.parse_time_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+     
+@@ -118,7 +121,7 @@ bool CoolSolveRunner::run(const SolverOptions& options, bool enableTracing) {
+     // 3. Infer & Initialize Variables
+     try {
+         t1 = std::chrono::high_resolution_clock::now();
+-        inferVariables(*ir_);
++        inferVariables(*ir_, solverOptions_.coolpropConfig.units);
+         initializeVariables(*ir_);
+         t2 = std::chrono::high_resolution_clock::now();
+         timing_.infer_time_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+@@ -164,9 +167,9 @@ bool CoolSolveRunner::run(const SolverOptions& options, bool enableTracing) {
+ 
+         if (integralModel_) {
+             // ----- Dynamic (INTEGRAL) path -----
+-            IntegralSolver isolver(parseResult_.program, *ir_, analysisResult_, options,
++            IntegralSolver isolver(parseResult_.program, *ir_, analysisResult_, solverOptions_,
+                                    &lookupTableStore_);
+-            integralResult_ = isolver.solve(makeIntegratorOptions(options));
++            integralResult_ = isolver.solve(makeIntegratorOptions(solverOptions_));
+             // Map the integral result onto solveResult_ so the existing
+             // debug/JSON/.sol downstream code keeps working unchanged.
+             solveResult_.success = integralResult_.success;
+@@ -180,9 +183,9 @@ bool CoolSolveRunner::run(const SolverOptions& options, bool enableTracing) {
+             solveResult_.diagnostics = integralResult_.diagnostics;
+         } else {
+             // ----- Algebraic path (unchanged) -----
+-            Solver solver(*ir_, analysisResult_, options.coolpropConfig);
++            Solver solver(*ir_, analysisResult_, solverOptions_.coolpropConfig);
+             solver.setLookupTableStore(&lookupTableStore_);
+-            solveResult_ = solver.solve(options, enableTracing);
++            solveResult_ = solver.solve(solverOptions_, enableTracing);
+         }
+ 
+         t2 = std::chrono::high_resolution_clock::now();
+diff --git a/src/server.cpp b/src/server.cpp
+index 78c3c2a..57a7d14 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -1340,7 +1340,7 @@ int startServer(const ServerOptions& options) {
+                 
+                 // Run variable inference to detect fluids used in the model
+                 try {
+-                    inferVariables(ir);
++                    inferVariables(ir, parseResult.unitSystem);
+                 } catch (...) {
+                     // Non-fatal: inference failure shouldn't block parse results
+                 }
+@@ -1817,7 +1817,7 @@ int startServer(const ServerOptions& options) {
+                             runner.getIR(),
+                             runner.getSolveResult().variables,
+                             runner.getSolveResult().stringVariables,
+-                            solverOpts.coolpropConfig,
++                            runner.getSolverOptions().coolpropConfig,   // with the units of the model
+                             1e-3,
+                             &runner.getLookupTableStore());
+                         checkFatalError = checkResult.fatalError;
+@@ -2377,11 +2377,14 @@ int startServer(const ServerOptions& options) {
+                     writeStringToFile(tmpEes.string(), eescode);
+                     EESParser parser;
+                     parser.setIncludeResolver(parametricIncludes);
++                    parser.setDefaultUnits(solverOpts.coolpropConfig.units);
+                     auto parseResult = parser.parseFile(tmpEes.string());
++                    // solve every point in the model's units
++                    solverOpts.coolpropConfig.units = parseResult.unitSystem;
+                     if (parseResult.success) {
+                         try {
+                             auto templateIR = IR::fromAST(parseResult.program);
+-                            inferVariables(templateIR);
++                            inferVariables(templateIR, solverOpts.coolpropConfig.units);
+                             initializeVariables(templateIR);
+                             cachedAnalysis = StructuralAnalyzer::analyze(templateIR);
+                         } catch (...) {
+@@ -2449,6 +2452,7 @@ int startServer(const ServerOptions& options) {
+                             auto t1 = std::chrono::high_resolution_clock::now();
+                             EESParser parser;
+                             parser.setIncludeResolver(parametricIncludes);
++                            parser.setDefaultUnits(solverOpts.coolpropConfig.units);
+                             auto parseResult = parser.parseFile(tmpEes.string());
+                             auto t2 = std::chrono::high_resolution_clock::now();
+                             parseMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+@@ -2457,6 +2461,7 @@ int startServer(const ServerOptions& options) {
+                             
+                             t1 = std::chrono::high_resolution_clock::now();
+                             IR ir = IR::fromAST(parseResult.program);
++                            setConstantValues(ir, solverOpts.coolpropConfig.units);   // R#, Po# in the model's units
+                             t2 = std::chrono::high_resolution_clock::now();
+                             irMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+                             
+diff --git a/src/solver.cpp b/src/solver.cpp
+index da0d475..d43e7e8 100644
+--- a/src/solver.cpp
++++ b/src/solver.cpp
+@@ -448,6 +448,15 @@ bool loadSolverOptionsFromFile(const std::string& path, SolverOptions& options)
+             else if (key == "coolpropEnableSuperancillaries") options.coolpropConfig.enableSuperancillaries = parseBool(val);
+             else if (key == "coolpropChebyshevDensitySolver") options.coolpropConfig.chebyshevDensitySolver = parseBool(val);
+             else if (key == "coolpropIncompChebyshevCaloric") options.coolpropConfig.incompChebyshevCaloric = parseBool(val);
++            // Default units of the folder's models (`unitSystem = K kPa kJ`); a model's $UnitSystem overrides them.
++            else if (key == "unitSystem") {
++                std::string unsupported, unknown;
++                applyUnitSettings(val, options.coolpropConfig.units, &unsupported, &unknown);
++                if (!unsupported.empty())
++                    std::cerr << "[Warning] coolsolve.conf: unitSystem: CoolSolve does not support " << unsupported << "\n";
++                if (!unknown.empty())
++                    std::cerr << "[Warning] coolsolve.conf: unitSystem: unknown unit setting " << unknown << "; ignored\n";
++            }
+             // LaTeX report options
+             else if (key == "enableLatexReport") options.enableLatexReport = parseBool(val);
+             else if (key == "latexCompiler") options.latexCompiler = val;
+diff --git a/src/units.cpp b/src/units.cpp
+index f12ab6e..8d9a9b7 100644
+--- a/src/units.cpp
++++ b/src/units.cpp
+@@ -1,6 +1,8 @@
+ #include "coolsolve/units.h"
+ #include <algorithm>
+ #include <array>
++#include <map>
++#include <sstream>
+ #include <cctype>
+ #include <stdexcept>
+ #include <unordered_map>
+@@ -392,6 +394,53 @@ std::string unitSettingReplacement(const std::string& setting, const UnitSystem&
+     return "energies are read in " + units.energy;   // J, kJ, Btu, kcal: the settings left
+ }
+ 
++bool applyUnitSetting(const std::string& setting, UnitSystem& units) {
++    const std::string s = normalize(setting);
++    if (s == "si" || s == "mass" || s == "deg") return true;
++    if (s == "eng" || s == "molar" || s == "rad" || s == "btu" || s == "kcal") return false;
++    // canonical spellings, as UnitConverter expects them
++    static const std::map<std::string, std::string> temperatures = {{"c", "C"}, {"k", "K"}, {"f", "F"}, {"r", "R"}};
++    static const std::map<std::string, std::string> pressures = {
++        {"pa", "Pa"}, {"kpa", "kPa"}, {"bar", "bar"}, {"mpa", "MPa"}, {"atm", "atm"}, {"psia", "psia"}};
++    if (const auto t = temperatures.find(s); t != temperatures.end()) {
++        units.temperature = t->second;
++        return true;
++    }
++    if (const auto p = pressures.find(s); p != pressures.end()) {
++        units.pressure = p->second;
++        return true;
++    }
++    if (s == "j" || s == "kj") {
++        const std::string e = s == "j" ? "J" : "kJ";
++        units.energy = e;
++        units.specific_energy = e + "/kg";
++        units.specific_entropy = e + "/kg-K";
++        units.specific_heat = e + "/kg-K";
++        return true;
++    }
++    unitSettingActive(setting, units);   // throws for an unknown setting
++    return false;
++}
++
++void applyUnitSettings(const std::string& settings, UnitSystem& units, std::string* unsupported, std::string* unknown) {
++    std::string words = settings;
++    std::replace(words.begin(), words.end(), ',', ' ');
++    std::istringstream in(words);
++    for (std::string word; in >> word;) {
++        try {
++            if (applyUnitSetting(word, units)) continue;
++            if (unsupported)
++                *unsupported += (unsupported->empty() ? "" : ", ") + word + " (" + unitSettingReplacement(word, units) + ")";
++        } catch (const std::runtime_error&) {
++            if (unknown) *unknown += (unknown->empty() ? "'" : ", '") + word + "'";
++        }
++    }
++}
++
++std::string describeUnitSystem(const UnitSystem& units) {
++    return "SI Mass Deg " + units.pressure + " " + units.temperature + " " + units.energy;
++}
++
+ double UnitConverter::toSI(double value, UnitType type, const std::string& unit) {
+     std::string u = normalize(unit);
+     
+diff --git a/src/user_hints.cpp b/src/user_hints.cpp
+index 17c8803..36d78c6 100644
+--- a/src/user_hints.cpp
++++ b/src/user_hints.cpp
+@@ -369,7 +369,7 @@ void warnLiBrSolutionCaloric(DiagnosticCollector* diag) {
+ }
+ 
+ std::string coolPropUnitsReminder(const UnitSystem& units) {
+-    return " (CoolSolve default units: T in " + units.temperature +
++    return " (units of the model: T in " + units.temperature +
+            ", P in " + units.pressure +
+            ", H in " + units.specific_energy +
+            ", S in " + units.specific_entropy + ")";
+diff --git a/src/variable_inference.cpp b/src/variable_inference.cpp
+index 665a557..ae54ec7 100644
+--- a/src/variable_inference.cpp
++++ b/src/variable_inference.cpp
+@@ -1,4 +1,5 @@
+ #include "coolsolve/variable_inference.h"
++#include "coolsolve/constants.h"
+ #include "coolsolve/ast.h"
+ #include "coolsolve/units.h"
+ #include "coolsolve/fluids.h"
+@@ -129,10 +130,18 @@ namespace {
+     }
+ }
+ 
+-void inferVariables(IR& ir) {
+-    UnitSystem defaultUnits; // Use default unit system
+-    // Note: Ideally we should read $UnitSystem directive if parsed, 
+-    // but for now we use the defaults in units.h (SI/EES standard)
++void setConstantValues(IR& ir, const UnitSystem& units) {
++    // The main program's constants are IR variables holding their default-unit values
++    std::vector<std::string> names;
++    for (const auto& entry : ir.getVariables())
++        if (Constants::isConstant(entry.first)) names.push_back(entry.first);
++    for (const auto& name : names)
++        if (VariableInfo* info = ir.getVariableMutable(name)) info->solutionValue = Constants::getValue(name, units);
++}
++
++void inferVariables(IR& ir, const UnitSystem& units) {
++    const UnitSystem& defaultUnits = units;   // the model's units
++    setConstantValues(ir, units);
+ 
+     // 2. Scan for inputs in all function calls
+     auto processCall = [&](const FunctionCall& func) {
+diff --git a/tests/test_evaluator.cpp b/tests/test_evaluator.cpp
+index d6f553c..4260b41 100644
+--- a/tests/test_evaluator.cpp
++++ b/tests/test_evaluator.cpp
+@@ -1764,7 +1764,7 @@ TEST_CASE("CoolProp unit hints for suspicious inputs", "[evaluator][unit-hints]"
+     }
+ }
+ 
+-TEST_CASE("CoolProp error messages mention default units", "[evaluator][errors]") {
++TEST_CASE("CoolProp error messages mention the units of the model", "[evaluator][errors]") {
+     coolsolve::EESParser parser;
+ 
+     SECTION("Missing second input mentions units") {
+@@ -1781,7 +1781,7 @@ TEST_CASE("CoolProp error messages mention default units", "[evaluator][errors]"
+                 sysEval.evaluateBlock(i);
+             } catch (const std::exception& e) {
+                 std::string msg = e.what();
+-                if (msg.find("CoolSolve default units") != std::string::npos) {
++                if (msg.find("units of the model") != std::string::npos) {
+                     mentionsUnits = true;
+                 }
+             }
+diff --git a/tests/test_examples.cpp b/tests/test_examples.cpp
+index 7fdf782..dc396de 100644
+--- a/tests/test_examples.cpp
++++ b/tests/test_examples.cpp
+@@ -297,7 +297,7 @@ ExampleTestResult testExampleFile(const fs::path& filepath) {
+                     // Full equation verification: check all equations are satisfied
+                     auto checkRes = coolsolve::checkSolution(
+                         runner.getIR(), solveRes.variables, solveRes.stringVariables,
+-                        options.coolpropConfig, 1e-3, &runner.getLookupTableStore());
++                        runner.getSolverOptions().coolpropConfig, 1e-3, &runner.getLookupTableStore());
+                     result.equationCheckDone = true;
+                     result.allEquationsSatisfied = checkRes.allSatisfied;
+                     result.equationsChecked = checkRes.satisfiedCount + checkRes.violatedCount;
+diff --git a/tests/test_library_gaps.cpp b/tests/test_library_gaps.cpp
+index 2eafa3b..75c094a 100644
+--- a/tests/test_library_gaps.cpp
++++ b/tests/test_library_gaps.cpp
+@@ -124,7 +124,7 @@ ModelRun runModel(const std::string& code,
+         run.strings = res.stringVariables;
+         for (const auto& br : res.blockResults) run.iterations += br.iterations;
+         const auto check = checkSolution(runner.getIR(), res.variables, res.stringVariables,
+-                                         options.coolpropConfig, 1e-3, &runner.getLookupTableStore());
++                                         runner.getSolverOptions().coolpropConfig, 1e-3, &runner.getLookupTableStore());
+         run.verified = check.allSatisfied;
+         for (const auto& d : check.diagnostics.items())
+             if (d.severity == DiagnosticSeverity::Error) run.checkErrors.push_back(d.message);
+@@ -20292,12 +20292,12 @@ h_C3H8_ref = ENTHALPY(C3H8,T=T_ref)
+ }
+ 
+ // ============================================================================
+-// CS-GAP-UNITSYSTEM: a $UnitSystem directive that differs from CoolSolve's fixed units gives a warning
++// CS-GAP-UNITSYSTEM: $UnitSystem selects the temperature, pressure and energy units of the model
+ // ============================================================================
+ 
+ namespace {
+ 
+-/// "line: message" of the P010 warnings ($UnitSystem different from CoolSolve's fixed units) of the diagnostics `items`.
++/// "line: message" of the P010 warnings (settings of $UnitSystem that CoolSolve does not support) of `items`.
+ std::vector<std::string> unitSystemWarnings(const std::vector<Diagnostic>& items) {
+     std::vector<std::string> out;
+     for (const auto& d : items)
+@@ -20309,10 +20309,11 @@ std::vector<std::string> unitSystemWarnings(const std::vector<Diagnostic>& items
+     return out;
+ }
+ 
+-/// The warning for the directive `$UnitSystem <settings>` whose differences read `clauses`.
+-std::string unitSystemMessage(const std::string& settings, const std::string& clauses) {
+-    return "$UnitSystem " + settings + ": CoolSolve's units are fixed (SI, mass basis, degrees, Pa, \xC2\xB0" "C, J) and the "
+-           "directive does not change them: " + clauses + ". Convert the model to SI-C-Pa-J (docs/ees_import.md \xC2\xA7" "6)";
++/// The warning for the directive `$UnitSystem <settings>` whose unsupported settings read `clauses`, the model
++/// being solved in `solvedIn`.
++std::string unitSystemMessage(const std::string& settings, const std::string& clauses, const std::string& solvedIn) {
++    return "$UnitSystem " + settings + ": " + clauses + ". The model is solved in " + solvedIn +
++           " (docs/language_reference.md, $UnitSystem)";
+ }
+ 
+ /// The only P010 warning of `code` ("line: message"), or "" when there is none (CHECKs that there are not several).
+@@ -20324,164 +20325,225 @@ std::string unitSystemWarningOf(const std::string& code) {
+ 
+ }  // namespace
+ 
+-TEST_CASE("CS-GAP-UNITSYSTEM: the register reproducer ($UnitSystem SI Mass Deg kPa C kJ) warns at the directive line",
++TEST_CASE("CS-GAP-UNITSYSTEM: the register reproducer ($UnitSystem SI Mass Deg kPa C kJ) is solved in kPa and kJ",
+           "[library-gaps][unitsystem]") {
+-    // was: SUCCESS with no warning on the directive; P = 100 was read in Pa (EES with kPa: 100 kPa)
+-    const std::string code = "$UnitSystem SI Mass Deg kPa C kJ\nP = 100\nh = enthalpy(Water, T=25, P=P)\n";
++    // was: P = 100 read in Pa with a warning; EES reads it in kPa
++    const std::string code = "$UnitSystem SI Mass Deg kPa C kJ\nP = 100\nh = enthalpy(Water, T=25, P=P)\n"
++                             "s = entropy(Water, T=25, P=P)\ncp = cp(Water, T=25, P=P)\n";
+     const auto parsed = parseFull(code);
+     CHECK(parsed.errors.empty());
+-    CHECK(parsed.equationCount == 2);
+-    CHECK(unitSystemWarnings(parsed.diagnostics.items()) ==
+-          std::vector<std::string>{"1: " + unitSystemMessage("SI Mass Deg kPa C kJ",
+-              "this model asks for kPa (pressures are read in Pa), kJ (energies are read in J)")});
++    CHECK(unitSystemWarnings(parsed.diagnostics.items()).empty());
++    CHECK(parsed.unitSystemDirective);
++    CHECK(parsed.unitSystem.pressure == "kPa");
++    CHECK(parsed.unitSystem.specific_energy == "kJ/kg");
+ 
+     auto run = runModel(code);
+     INFO(run.message);
+-    REQUIRE(run.parseOk);
+-    REQUIRE(run.solveOk);   // the warning is not an error: the model solves, in Pa and J
++    REQUIRE(run.solveOk);
+     CHECK(run.verified);
+-    CHECK(anyContains(run.warnings, "this model asks for kPa (pressures are read in Pa), kJ (energies are read in J)"));
+-    CHECK_THAT(run["h"], WithinRel(CoolProp::PropsSI("H", "T", 298.15, "P", 100.0, "Water"), 1e-9));   // 100 Pa, not 100 kPa
++    CHECK_THAT(run["h"], WithinRel(CoolProp::PropsSI("H", "T", 298.15, "P", 1e5, "Water") / 1000, 1e-9));   // kJ/kg at 100 kPa
++    CHECK_THAT(run["s"], WithinRel(CoolProp::PropsSI("S", "T", 298.15, "P", 1e5, "Water") / 1000, 1e-9));   // kJ/kg-K
++    CHECK_THAT(run["cp"], WithinRel(CoolProp::PropsSI("C", "T", 298.15, "P", 1e5, "Water") / 1000, 1e-9));
++    CHECK(run.units.at("h") == "kJ/kg");
++    CHECK(run.units.at("P") == "kPa");
++}
++
++TEST_CASE("CS-GAP-UNITSYSTEM: temperatures in K, F and R", "[library-gaps][unitsystem]") {
++    // the case of the user report: 1510 K written as such, not as 1510-273.15
++    const auto k = runModel("$UnitSystem SI Mass Deg Pa K J\nS1 = entropy(Water, T=1510, P=101325)\n"
++                            "T2 = temperature(Water, P=101325, h=enthalpy(Water, T=400, P=101325))\n");
++    INFO(k.message);
++    REQUIRE(k.solveOk);
++    CHECK(k.verified);
++    CHECK_THAT(k["S1"], WithinRel(CoolProp::PropsSI("S", "T", 1510.0, "P", 101325.0, "Water"), 1e-9));
++    CHECK_THAT(k["T2"], WithinRel(400.0, 1e-9));   // an output temperature is in K too
++    const auto c = runModel("S1 = entropy(Water, T=1510-273.15, P=101325)\n");
++    REQUIRE(c.solveOk);
++    CHECK_THAT(k["S1"], WithinRel(c["S1"], 1e-12));   // the same state as the default units
++
++    const auto f = runModel("$UnitSystem SI Mass Deg Pa F J\nh = enthalpy(Water, T=212, P=1E5)\n");
++    REQUIRE(f.solveOk);
++    CHECK_THAT(f["h"], WithinRel(CoolProp::PropsSI("H", "T", 373.15, "P", 1e5, "Water"), 1e-9));
++    const auto r = runModel("$UnitSystem SI Mass Deg Pa R J\nh = enthalpy(Water, T=671.67, P=1E5)\n");
++    REQUIRE(r.solveOk);
++    CHECK_THAT(r["h"], WithinRel(CoolProp::PropsSI("H", "T", 373.15, "P", 1e5, "Water"), 1e-9));
++
++    // an ideal gas follows the unit system as a real fluid does
++    const auto igK = runModel("$UnitSystem SI Mass Deg Pa K J\ns = entropy(H2O, T=1510, P=101325)\n");
++    const auto igC = runModel("s = entropy(H2O, T=1236.85, P=101325)\n");
++    REQUIRE(igK.solveOk);
++    REQUIRE(igC.solveOk);
++    CHECK_THAT(igK["s"], WithinRel(igC["s"], 1e-12));
++}
++
++TEST_CASE("CS-GAP-UNITSYSTEM: every pressure unit", "[library-gaps][unitsystem]") {
++    const std::vector<std::pair<std::string, double>> pressures = {
++        {"Pa", 1e5}, {"kPa", 100.0}, {"bar", 1.0}, {"MPa", 0.1}, {"atm", 1e5 / 101325.0}, {"psia", 1e5 / 6894.75729}};
++    const double expected = CoolProp::PropsSI("H", "T", 298.15, "P", 1e5, "Water");
++    for (const auto& [unit, value] : pressures) {
++        INFO(unit);
++        std::ostringstream code;
++        code << std::setprecision(17) << "$UnitSystem SI Mass Deg " << unit << " C J\nh = enthalpy(Water, T=25, P=" << value
++             << ")\nP_out = p_sat(Water, T=100)\n";
++        const auto run = runModel(code.str());
++        REQUIRE(run.solveOk);
++        CHECK(run.verified);
++        CHECK_THAT(run["h"], WithinRel(expected, 1e-9));
++        // an output pressure is in the unit of the model: p_sat(100 C) in Pa, scaled as the input
++        CHECK_THAT(run["P_out"], WithinRel(CoolProp::PropsSI("P", "T", 373.15, "Q", 0.0, "Water") * value / 1e5, 1e-6));
++    }
+ }
+ 
+-TEST_CASE("CS-GAP-UNITSYSTEM: each setting that differs is named, with what CoolSolve uses instead",
++TEST_CASE("CS-GAP-UNITSYSTEM: the solver guesses unknown temperatures and pressures in the units of the model",
++          "[library-gaps][unitsystem]") {
++    // T is found from h: its first guess comes from the inference, which must be in K, not 20 (C)
++    const auto run = runModel("$UnitSystem SI Mass Deg kPa K kJ\nP = 500\nh = 300\nh = enthalpy(Water, T=T, P=P)\n");
++    INFO(run.message);
++    REQUIRE(run.solveOk);
++    CHECK(run.verified);
++    CHECK_THAT(run["T"], WithinRel(CoolProp::PropsSI("T", "H", 3e5, "P", 5e5, "Water"), 1e-8));
++    CHECK(run.units.at("T") == "K");
++}
++
++TEST_CASE("CS-GAP-UNITSYSTEM: R# and Po# follow the unit system", "[library-gaps][unitsystem]") {
++    const auto kj = runModel("$UnitSystem SI Mass Deg kPa C kJ\nR = R#\nP0 = Po#\nT0 = To#\n");
++    REQUIRE(kj.solveOk);
++    CHECK_THAT(kj["R"], WithinRel(8.314462618, 1e-12));   // kJ/kmol-K
++    CHECK_THAT(kj["P0"], WithinRel(101.325, 1e-12));      // kPa
++    CHECK_THAT(kj["T0"], WithinRel(298.15, 1e-12));       // To# does not depend on the unit system
++    const auto plain = runModel("R = R#\nP0 = Po#\n");
++    REQUIRE(plain.solveOk);
++    CHECK_THAT(plain["R"], WithinRel(8314.462618, 1e-12));
++    CHECK_THAT(plain["P0"], WithinRel(101325.0, 1e-12));
++    // in a FUNCTION too (the constants are not IR variables there)
++    const auto fn = runModel("$UnitSystem SI Mass Deg bar C kJ\nFUNCTION f(x)\n  f = x*R#*Po#\nEND\ny = f(1)\n");
++    REQUIRE(fn.solveOk);
++    CHECK_THAT(fn["y"], WithinRel(8.314462618 * 1.01325, 1e-12));
++    // and in a $CONSTANT
++    const auto cst = runModel("$UnitSystem SI Mass Deg kPa C kJ\n$CONSTANT Rc# = R#/2\ny = Rc#\n");
++    REQUIRE(cst.solveOk);
++    CHECK_THAT(cst["y"], WithinRel(8.314462618 / 2, 1e-12));
++}
++
++TEST_CASE("CS-GAP-UNITSYSTEM: UNITSYSTEM() and $IF UNITSYSTEM follow the directive", "[library-gaps][unitsystem]") {
++    const std::string body = R"(
++u_Pa = unitsystem('Pa')
++u_kPa = unitsystem('kPa')
++u_C = unitsystem('C')
++u_K = unitsystem('K')
++u_J = unitsystem('J')
++u_kJ = unitsystem('kJ')
++u_Mass = unitsystem('Mass')
++u_Molar = unitsystem('Molar')
++)";
++    const auto run = runModel("$UnitSystem SI Mass Deg kPa K kJ\n" + body);
++    REQUIRE(run.solveOk);
++    CHECK(run["u_Pa"] == 0.0);   CHECK(run["u_kPa"] == 1.0);
++    CHECK(run["u_C"] == 0.0);    CHECK(run["u_K"] == 1.0);
++    CHECK(run["u_J"] == 0.0);    CHECK(run["u_kJ"] == 1.0);
++    CHECK(run["u_Mass"] == 1.0); CHECK(run["u_Molar"] == 0.0);
++    // the branch of the units in use is selected, below the directive
++    const auto branch = runModel("$UnitSystem SI Mass Deg kPa C kJ\n$IF UNITSYSTEM('kPa')\nP = 100\n$ELSE\nP = 1E5\n$ENDIF\n"
++                                 "h = enthalpy(Water, T=25, P=P)\n");
++    REQUIRE(branch.solveOk);
++    CHECK_THAT(branch["P"], WithinAbs(100.0, 1e-12));
++    CHECK_THAT(branch["h"], WithinRel(CoolProp::PropsSI("H", "T", 298.15, "P", 1e5, "Water") / 1000, 1e-9));
++    // the guard of the ULiege combustion library fires in K
++    const auto guard = runModel("$UnitSystem SI Mass Deg Pa K J\nFUNCTION g(x)\n"
++                                "  IF (unitsystem('K')=1)  THEN CALL error('Please, set C for temperature units!')\n"
++                                "  g = 2*x\nEND\na = g(3)\n");
++    CHECK_FALSE(guard.solveOk);
++    CHECK(guard.message.find("Please, set C for temperature units!") != std::string::npos);
++}
++
++TEST_CASE("CS-GAP-UNITSYSTEM: the settings CoolSolve does not support are named in a warning",
+           "[library-gaps][unitsystem]") {
+-    CHECK(unitSystemWarningOf("$UnitSystem Eng Mass Deg F psia Btu\nx = 1\n") ==
+-          "1: " + unitSystemMessage("Eng Mass Deg F psia Btu",
+-              "this model asks for Eng (CoolSolve works in SI), F (temperatures are read in \xC2\xB0" "C), "
+-              "psia (pressures are read in Pa), Btu (energies are read in J)"));
+     CHECK(unitSystemWarningOf("$UnitSystem SI Molar Deg Pa C J\nx = 1\n") ==
+-          "1: " + unitSystemMessage("SI Molar Deg Pa C J", "this model asks for Molar (CoolSolve works on a mass basis)"));
++          "1: " + unitSystemMessage("SI Molar Deg Pa C J", "CoolSolve does not support Molar (CoolSolve works on a mass basis)",
++                                    "SI Mass Deg Pa C J"));
+     CHECK(unitSystemWarningOf("$UnitSystem SI Mass Rad Pa C J\nx = 1\n") ==
+-          "1: " + unitSystemMessage("SI Mass Rad Pa C J", "this model asks for Rad (angles are read in degrees)"));
+-    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg Pa K J\nx = 1\n") ==
+-          "1: " + unitSystemMessage("SI Mass Deg Pa K J", "this model asks for K (temperatures are read in \xC2\xB0" "C)"));
+-    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg Pa R J\nx = 1\n") ==
+-          "1: " + unitSystemMessage("SI Mass Deg Pa R J", "this model asks for R (temperatures are read in \xC2\xB0" "C)"));
+-    for (const std::string pressure : {"kPa", "MPa", "bar", "psia", "atm"})
+-        CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg " + pressure + " C J\nx = 1\n") ==
+-              "1: " + unitSystemMessage("SI Mass Deg " + pressure + " C J",
+-                  "this model asks for " + pressure + " (pressures are read in Pa)"));
+-    for (const std::string energy : {"kJ", "Btu", "kcal"})
+-        CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg Pa C " + energy + "\nx = 1\n") ==
+-              "1: " + unitSystemMessage("SI Mass Deg Pa C " + energy,
+-                  "this model asks for " + energy + " (energies are read in J)"));
+-}
+-
+-TEST_CASE("CS-GAP-UNITSYSTEM: the directive that matches CoolSolve's units gives no warning",
+-          "[library-gaps][unitsystem]") {
+-    // the form of the one library model with the directive (ball_valve_authority), then every spelling
+-    for (const std::string directive : {"$UnitSystem SI MASS DEG PA C J", "$UnitSystem SI Mass Deg Pa C J",
+-                                        "$unitsystem si mass deg pa c j", "$UNITSYSTEM SI MASS DEG PA C J",
+-                                        "  $UnitSystem  SI   Mass  Deg  Pa  C  J  ", "$UnitSystem SI Mass Deg Pa C J \"SI-C-Pa-J\"",
+-                                        "$UnitSystem SI Mass Deg Pa C J {as EES}", "$UnitSystem SI Mass Deg Pa C J // as EES",
+-                                        "$UnitSystem SI", "$UnitSystem Pa", "$UnitSystem", "$UnitSystem SI,Mass,Deg,Pa,C,J"}) {
++          "1: " + unitSystemMessage("SI Mass Rad Pa C J", "CoolSolve does not support Rad (angles are read in degrees)",
++                                    "SI Mass Deg Pa C J"));
++    // Eng: the temperature and pressure settings are applied, Eng and Btu are not
++    CHECK(unitSystemWarningOf("$UnitSystem Eng Mass Deg F psia Btu\nx = 1\n") ==
++          "1: " + unitSystemMessage("Eng Mass Deg F psia Btu",
++                                    "CoolSolve does not support Eng (CoolSolve works in SI), Btu (energies are read in J)",
++                                    "SI Mass Deg psia F J"));
++    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg kPa C kcal\nx = 1\n") ==
++          "1: " + unitSystemMessage("SI Mass Deg kPa C kcal", "CoolSolve does not support kcal (energies are read in J)",
++                                    "SI Mass Deg kPa C J"));
++    // an unknown word
++    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg kPa C kJ furlong\nx = 1\n") ==
++          "1: " + unitSystemMessage("SI Mass Deg kPa C kJ furlong", "'furlong' is not a unit setting CoolSolve knows",
++                                    "SI Mass Deg kPa C kJ"));
++    // a warning is not an error: the model is solved in the units that are supported
++    auto run = runModel("$UnitSystem SI Molar Deg kPa C kJ\nh = enthalpy(Water, T=25, P=100)\n");
++    REQUIRE(run.solveOk);
++    CHECK(anyContains(run.warnings, "CoolSolve does not support Molar"));
++    CHECK_THAT(run["h"], WithinRel(CoolProp::PropsSI("H", "T", 298.15, "P", 1e5, "Water") / 1000, 1e-9));
++}
++
++TEST_CASE("CS-GAP-UNITSYSTEM: the directive of CoolSolve's default units changes nothing", "[library-gaps][unitsystem]") {
++    for (const std::string directive : {"$UnitSystem SI MASS DEG PA C J", "$unitsystem si mass deg pa c j",
++                                        "  $UnitSystem  SI   Mass  Deg  Pa  C  J  ", "$UnitSystem SI Mass Deg Pa C J {as EES}",
++                                        "$UnitSystem SI", "$UnitSystem", "$UnitSystem SI,Mass,Deg,Pa,C,J"}) {
+         INFO(directive);
+         const std::string code = directive + "\nP = 1E5\nh = enthalpy(Water, T=25, P=P)\n";
+         CHECK(unitSystemWarningOf(code) == "");
+         auto run = runModel(code);
+         REQUIRE(run.solveOk);
+-        for (const auto& w : run.warnings) CHECK(w.find("$UnitSystem") == std::string::npos);
+         CHECK_THAT(run["h"], WithinRel(CoolProp::PropsSI("H", "T", 298.15, "P", 1e5, "Water"), 1e-9));
+     }
+ }
+ 
+-TEST_CASE("CS-GAP-UNITSYSTEM: the keywords are case-insensitive and shown as the model spells them",
++TEST_CASE("CS-GAP-UNITSYSTEM: a directive that is commented out or in a removed $IF branch is not applied",
+           "[library-gaps][unitsystem]") {
+-    const std::string clauses = "this model asks for KPA (pressures are read in Pa), kj (energies are read in J)";
+-    CHECK(unitSystemWarningOf("$UNITSYSTEM SI MASS DEG KPA C kj\nx = 1\n") == "1: " + unitSystemMessage("SI MASS DEG KPA C kj", clauses));
+-    CHECK(unitSystemWarningOf("$unitsystem si mass deg KPA c kj\nx = 1\n") == "1: " + unitSystemMessage("si mass deg KPA c kj", clauses));
+-    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg KPA C kj\nx = 1\n") == "1: " + unitSystemMessage("SI Mass Deg KPA C kj", clauses));
+-}
+-
+-TEST_CASE("CS-GAP-UNITSYSTEM: an unknown setting is reported in the same warning", "[library-gaps][unitsystem]") {
+-    const std::string unknown = "'furlong' is not a unit setting CoolSolve knows";
+-    // alone: the directive is otherwise the matching one, the warning is still given
+-    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg Pa C J furlong\nx = 1\n") ==
+-          "1: " + unitSystemMessage("SI Mass Deg Pa C J furlong", unknown));
+-    // with a setting that differs: one warning with both
+-    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Deg kPa C kJ furlong\nx = 1\n") ==
+-          "1: " + unitSystemMessage("SI Mass Deg kPa C kJ furlong",
+-              "this model asks for kPa (pressures are read in Pa), kJ (energies are read in J); " + unknown));
+-    // an unknown setting is not an error: the model parses and solves
+-    auto run = runModel("$UnitSystem SI Mass Deg Pa C furlong\nx = 2\n");
+-    REQUIRE(run.parseOk);
+-    REQUIRE(run.solveOk);
+-    CHECK_THAT(run["x"], WithinAbs(2.0, 1e-12));
+-    CHECK(anyContains(run.warnings, unknown));
+-}
+-
+-TEST_CASE("CS-GAP-UNITSYSTEM: one warning per $UnitSystem line that differs, at its line", "[library-gaps][unitsystem]") {
+-    const auto warnings = unitSystemWarnings(parseFull(
+-        "$UnitSystem SI Mass Deg kPa C kJ\nx = 1\n$UnitSystem SI Mass Deg Pa C J\ny = 2\n$UnitSystem Eng Mass Deg Pa C J\n")
+-        .diagnostics.items());
+-    REQUIRE(warnings.size() == 2);
+-    CHECK(warnings[0].rfind("1: $UnitSystem SI Mass Deg kPa C kJ: ", 0) == 0);
+-    CHECK(warnings[1].rfind("5: $UnitSystem Eng Mass Deg Pa C J: ", 0) == 0);
+-    // not at the top of the file
+-    CHECK(unitSystemWarningOf("x = 1\n\"a comment\"\n  $UnitSystem SI Mass Deg Pa K J\ny = x + 1\n") ==
+-          "3: " + unitSystemMessage("SI Mass Deg Pa K J", "this model asks for K (temperatures are read in \xC2\xB0" "C)"));
+-}
+-
+-TEST_CASE("CS-GAP-UNITSYSTEM: a directive that is commented out or in a removed $IF branch gives no warning",
+-          "[library-gaps][unitsystem]") {
+-    CHECK(unitSystemWarningOf("{$UnitSystem SI Mass Deg kPa C kJ}\nx = 1\n") == "");
+-    CHECK(unitSystemWarningOf("\"$UnitSystem SI Mass Deg kPa C kJ\"\nx = 1\n") == "");
+-    CHECK(unitSystemWarningOf("// $UnitSystem SI Mass Deg kPa C kJ\nx = 1\n") == "");
+-    CHECK(unitSystemWarningOf("$IF UNITSYSTEM('kPa')\n$UnitSystem SI Mass Deg kPa C kJ\n$ENDIF\nx = 1\n") == "");
+-    CHECK(unitSystemWarningOf("$IFNOT UNITSYSTEM('Pa')\n$UnitSystem SI Mass Deg kPa C kJ\n$ENDIF\nx = 1\n") == "");
+-    // the selected branch is read: the line is that of the file
+-    CHECK(unitSystemWarningOf("$IF UNITSYSTEM('Pa')\nx = 1\n$ELSE\n$UnitSystem SI Mass Deg kPa C kJ\n$ENDIF\n") == "");
+-    CHECK(unitSystemWarningOf("$IFNOT UNITSYSTEM('Pa')\nx = 1\n$ELSE\n$UnitSystem SI Mass Deg kPa C kJ\n$ENDIF\n").rfind("4: ", 0) == 0);
++    for (const std::string code : {"{$UnitSystem SI Mass Deg kPa C kJ}\n", "\"$UnitSystem SI Mass Deg kPa C kJ\"\n",
++                                   "// $UnitSystem SI Mass Deg kPa C kJ\n",
++                                   "$IF UNITSYSTEM('kPa')\n$UnitSystem SI Mass Deg kPa C kJ\n$ENDIF\n"}) {
++        INFO(code);
++        const auto parsed = parseFull(code + "x = 1\n");
++        CHECK_FALSE(parsed.unitSystemDirective);
++        CHECK(parsed.unitSystem.pressure == "Pa");
++    }
++    const auto parsed = parseFull("$IFNOT UNITSYSTEM('kPa')\n$UnitSystem SI Mass Deg kPa C kJ\n$ENDIF\nx = 1\n");
++    CHECK(parsed.unitSystem.pressure == "kPa");   // the kept branch is read
+ }
+ 
+-TEST_CASE("CS-GAP-UNITSYSTEM: the directive does not change the results, UNITSYSTEM() reports the fixed units",
+-          "[library-gaps][unitsystem]") {
+-    const std::string body = R"(
+-P = 100
+-T = 25
+-h = enthalpy(Water, T=T, P=P)
+-s = entropy(Water, T=T, P=P)
+-rho = density(Water, T=T, P=P)
+-u_Pa = unitsystem('Pa')
+-u_kPa = unitsystem('kPa')
+-u_C = unitsystem('C')
+-u_K = unitsystem('K')
+-u_J = unitsystem('J')
+-u_kJ = unitsystem('kJ')
+-u_Deg = unitsystem('Deg')
+-u_Rad = unitsystem('Rad')
+-)";
+-    const auto plain = runModel(body);
++TEST_CASE("CS-GAP-UNITSYSTEM: the unitSystem key of coolsolve.conf sets the default units", "[library-gaps][unitsystem]") {
++    const fs::path confFile = fs::temp_directory_path() / "coolsolve_test_unitsystem.conf";
++    {
++        std::ofstream f(confFile);
++        f << "# units of the folder\nunitSystem = K kPa kJ\n";
++    }
++    SolverOptions conf;
++    REQUIRE(loadSolverOptionsFromFile(confFile.string(), conf));
++    fs::remove(confFile);
++    CHECK(conf.coolpropConfig.units.temperature == "K");
++    CHECK(conf.coolpropConfig.units.pressure == "kPa");
++    CHECK(conf.coolpropConfig.units.specific_entropy == "kJ/kg-K");
++    auto withConf = [&](SolverOptions& o) { o.coolpropConfig.units = conf.coolpropConfig.units; };
++    // a model without directive is in the units of the configuration
++    const auto plain = runModel("s = entropy(Water, T=1510, P=101.325)\n", {}, "", withConf);
++    INFO(plain.message);
+     REQUIRE(plain.solveOk);
+-    for (const std::string directive : {"$UnitSystem SI Mass Deg kPa C kJ", "$UnitSystem Eng Molar Rad psia F Btu",
+-                                        "$UnitSystem SI Mass Deg Pa K J"}) {
+-        INFO(directive);
+-        const auto run = runModel(directive + "\n" + body);
+-        REQUIRE(run.solveOk);
+-        CHECK(run.vars == plain.vars);   // identical: the directive is ignored
+-        CHECK(run["u_Pa"] == 1.0);
+-        CHECK(run["u_kPa"] == 0.0);   // whatever the directive says
+-        CHECK(run["u_C"] == 1.0);
+-        CHECK(run["u_K"] == 0.0);
+-        CHECK(run["u_J"] == 1.0);
+-        CHECK(run["u_kJ"] == 0.0);
+-        CHECK(run["u_Deg"] == 1.0);
+-        CHECK(run["u_Rad"] == 0.0);
+-        CHECK(anyContains(run.warnings, "CoolSolve's units are fixed"));
+-    }
+-    // $IF UNITSYSTEM('kPa') is false after a kPa directive too: the branch that is selected is the one of the fixed units
+-    const auto branch = runModel("$UnitSystem SI Mass Deg kPa C kJ\n$IF UNITSYSTEM('kPa')\nP = 100\n$ELSE\nP = 1E5\n$ENDIF\n");
+-    REQUIRE(branch.solveOk);
+-    CHECK_THAT(branch["P"], WithinAbs(1e5, 1e-9));
++    CHECK(plain.verified);
++    CHECK_THAT(plain["s"], WithinRel(CoolProp::PropsSI("S", "T", 1510.0, "P", 101325.0, "Water") / 1000, 1e-9));
++    // the directive of a model is applied on top of it: here only the pressure changes
++    const auto mixed = runModel("$UnitSystem bar\ns = entropy(Water, T=1510, P=1.01325)\n", {}, "", withConf);
++    REQUIRE(mixed.solveOk);
++    CHECK_THAT(mixed["s"], WithinRel(plain["s"], 1e-12));
+ }
+ 
+ TEST_CASE("CS-GAP-UNITSYSTEM: what stays as before (negative tests)", "[library-gaps][unitsystem]") {
+-    // no directive, no warning, and the usual P002 for an unknown directive is not replaced by this one
++    // no directive: the default units, no warning
+     CHECK(unitSystemWarningOf("x = 1\n") == "");
++    CHECK_FALSE(parseFull("x = 1\n").unitSystemDirective);
+     {
++        // a misspelled directive is the usual P002 and changes nothing
+         const auto parsed = parseFull("$UnitSystems SI Mass Deg kPa C kJ\nx = 1\n");
+         CHECK(unitSystemWarnings(parsed.diagnostics.items()).empty());
++        CHECK(parsed.unitSystem.pressure == "Pa");
+         bool unknownDirective = false;
+         for (const auto& d : parsed.diagnostics.items())
+             if (d.code == "P002") unknownDirective = true;
+@@ -20491,7 +20553,6 @@ TEST_CASE("CS-GAP-UNITSYSTEM: what stays as before (negative tests)", "[library-
+     auto run = runModel("$UnitSystem SI Mass Deg kPa C kJ\na = unitsystem('furlong')\n");
+     CHECK_FALSE(run.solveOk);
+     CHECK(anyContains({run.message}, "UNITSYSTEM: unknown unit setting 'furlong'"));
+-    // a model that is wrong for another reason keeps its error, the warning is only a warning
+     auto bad = runModel("$UnitSystem SI Mass Deg kPa C kJ\nx = \n");
+     CHECK_FALSE(bad.parseOk);
+ }
+diff --git a/tests/test_library_regression.cpp b/tests/test_library_regression.cpp
+index a65bda5..4dd75ea 100644
+--- a/tests/test_library_regression.cpp
++++ b/tests/test_library_regression.cpp
+@@ -380,7 +380,7 @@ SolveOutcome solveLikeCli(const fs::path& file, const coolsolve::LibraryStore& l
+         }
+         // The CLI writes its .sol only when this verification passes (tolerance 1e-3)
+         const auto check = coolsolve::checkSolution(runner.getIR(), solve.variables, solve.stringVariables,
+-                                                    options.coolpropConfig, 1e-3, &runner.getLookupTableStore());
++                                                    runner.getSolverOptions().coolpropConfig, 1e-3, &runner.getLookupTableStore());
+         if (!check.allSatisfied) {
+             out.message = "Solution verification failed: " + std::to_string(check.violatedCount) +
+                           " equation(s) violated";
+-- 
+2.43.0
+
+
+From 0b5087681a40edbbbb0e62d86b193fc4e992a639 Mon Sep 17 00:00:00 2001
+From: Kiowa_Wells <kiowa@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:41:02 -0500
+Subject: [PATCH 2/5] Show unit annotations in the Units column
+
+`T1 = 298 [K]` and `T1 = 298 "[K]"` were parsed but the unit never reached the
+variable: only units inferred from property calls were shown. The annotation of
+an equation `variable = ...` now labels its variable (display only, no
+conversion). An inferred unit does not replace it; plain comments and array
+indices (`b = a[2]`) are not taken as units.
+
+Tests: tests/test_library_gaps.cpp "CS-GAP-UNIT-LABEL".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01WX2YCTRQNLmSiHrJ46DYo7
+---
+ src/ir.cpp                  | 20 ++++++++++++++++++++
+ src/parser.cpp              | 12 ++++++++++++
+ tests/test_library_gaps.cpp | 19 +++++++++++++++++++
+ 3 files changed, 51 insertions(+)
+
+diff --git a/src/ir.cpp b/src/ir.cpp
+index ca157fc..c447b5a 100644
+--- a/src/ir.cpp
++++ b/src/ir.cpp
+@@ -275,6 +275,26 @@ IR IR::fromAST(const Program& program) {
+                 ir.addVariable(varName);
+             }
+ 
++            // A unit annotation (`T1 = 298 [K]` or `"[K]"`) labels the variable on the left (display only).
++            // The first annotation wins; inferred units do not replace it.
++            if (eq.lhs->is<Variable>()) {
++                std::string annotation = eq.units;
++                if (annotation.empty()) {   // "[K]" read as the inline comment
++                    const std::string& c = eq.comment;
++                    const size_t open = c.find_first_not_of(" \t");
++                    const size_t close = c.find_last_not_of(" \t");
++                    if (open != std::string::npos && c[open] == '[' && c[close] == ']' && close > open + 1 &&
++                        c.find(']') == close)
++                        annotation = c.substr(open + 1, close - open - 1);
++                }
++                const size_t first = annotation.find_first_not_of(" \t");
++                if (first != std::string::npos) {
++                    annotation = annotation.substr(first, annotation.find_last_not_of(" \t") - first + 1);
++                    auto it = ir.variables_.find(eq.lhs->as<Variable>().flattenedName());
++                    if (it != ir.variables_.end() && it->second.units.empty()) it->second.units = annotation;
++                }
++            }
++
+             // Handle string variable assignments (e.g., fluid$ = 'Water')
+             if (eq.lhs->is<Variable>() && eq.rhs->is<StringLiteral>()) {
+                 const auto& var = eq.lhs->as<Variable>();
+diff --git a/src/parser.cpp b/src/parser.cpp
+index a519f79..00af801 100644
+--- a/src/parser.cpp
++++ b/src/parser.cpp
+@@ -3759,6 +3759,18 @@ private:
+             return nullptr;
+         }
+         
++        // `T1 = 298 [K]`: keep the trailing annotation (the expression parser drops it) as the equation's unit.
++        // Only after a number, `)`, `]` or a blank, so an index like `a[3]` is not taken.
++        if (units.empty() && !rhsStr.empty() && rhsStr.back() == ']') {
++            const size_t open = rhsStr.rfind('[');
++            if (open != std::string::npos && open > 0 && rhsStr.find(']', open) == rhsStr.size() - 1) {
++                const char before = rhsStr[open - 1];
++                if (std::isdigit(static_cast<unsigned char>(before)) || before == '.' || before == ')' ||
++                    before == ']' || before == ' ' || before == '\t')
++                    units = trim(rhsStr.substr(open + 1, rhsStr.size() - open - 2));
++            }
++        }
++
+         auto stmt = std::make_shared<Statement>();
+         if (op == ":=") {
+             stmt->node = Assignment{lhs, rhs};
+diff --git a/tests/test_library_gaps.cpp b/tests/test_library_gaps.cpp
+index 75c094a..770d5e3 100644
+--- a/tests/test_library_gaps.cpp
++++ b/tests/test_library_gaps.cpp
+@@ -20535,6 +20535,25 @@ TEST_CASE("CS-GAP-UNITSYSTEM: the unitSystem key of coolsolve.conf sets the defa
+     CHECK_THAT(mixed["s"], WithinRel(plain["s"], 1e-12));
+ }
+ 
++TEST_CASE("CS-GAP-UNIT-LABEL: a unit annotation labels the variable it sets", "[library-gaps][unitsystem]") {
++    const auto run = runModel("$UnitSystem SI Mass Deg kPa K kJ\nT1 = 298 [K]\nT2 = 298 \"[K]\"\nP1 = 1e5[Pa]\n"
++                              "Sig = 2*T1 \"[kJ/kmol-K]\"\nc = (T1+1) [m]\nx = 3 \"a comment\"\n"
++                              "duplicate i=1,2\n  a[i] = i\nend\nb = a[2]\nh = enthalpy(Water, T=T3, P=100)\nT3 = 300 [C]\n");
++    INFO(run.message);
++    REQUIRE(run.solveOk);
++    CHECK(run.units.at("T1") == "K");
++    CHECK(run.units.at("T2") == "K");
++    CHECK(run.units.at("P1") == "Pa");
++    CHECK(run.units.at("Sig") == "kJ/kmol-K");
++    CHECK(run.units.at("c") == "m");
++    CHECK(run.units.at("x").empty());   // a comment is not a unit
++    CHECK(run.units.at("b").empty());   // an index is not a unit
++    CHECK(run.units.at("h") == "kJ/kg");   // inferred
++    CHECK(run.units.at("T3") == "C");   // the annotation is kept over the inferred K (a label: no conversion)
++    CHECK_THAT(run["T1"], WithinAbs(298.0, 1e-12));
++    CHECK_THAT(run["c"], WithinAbs(299.0, 1e-12));
++}
++
+ TEST_CASE("CS-GAP-UNITSYSTEM: what stays as before (negative tests)", "[library-gaps][unitsystem]") {
+     // no directive: the default units, no warning
+     CHECK(unitSystemWarningOf("x = 1\n") == "");
+-- 
+2.43.0
+
+
+From 0bf70a6981d34947b6b4c5e8d694923785a9006c Mon Sep 17 00:00:00 2001
+From: Kiowa Wells <kiowa@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:55:14 -0500
+Subject: [PATCH 3/5] Support the Molar basis and Rad angles of $UnitSystem
+
+- Molar: enthalpy, internal energy, entropy, cp, cv per kmol, density in
+  kmol/m^3 and volume in m^3/kmol, through the molar mass of each fluid (the
+  per-kg units stay those the evaluator converts with; inputs and outputs of a
+  property call are scaled at its boundary). Labels and initial guesses are per
+  kmol; LowerHeatingValue/HigherHeatingValue per kmol of fuel; molarmass()
+  stays kg/kmol. Humid air, NH3H2O and incompressibles have no single molar
+  mass: an error that says so.
+- Rad: sin, cos, tan and their inverses (and atan2) take and return radians.
+- UNITSYSTEM('Molar'), UNITSYSTEM('Rad') and $IF follow the directive.
+- Only Eng, Btu and kcal remain unsupported (P010 warning).
+
+Tests: tests/test_library_gaps.cpp [unitsystem] (molar properties, combustion
+balance equal on both bases, guesses, errors, radians).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01WX2YCTRQNLmSiHrJ46DYo7
+---
+ docs/ees_import.md                |  11 +--
+ docs/language_reference.md        |  33 ++++++---
+ examples/coolsolve.conf           |   3 +-
+ include/coolsolve/autodiff_node.h |   4 +-
+ include/coolsolve/units.h         |  26 +++++--
+ src/autodiff_node.cpp             |  14 ++--
+ src/evaluator.cpp                 |  62 +++++++++++++++--
+ src/integral/integral_solver.cpp  |   3 +-
+ src/units.cpp                     |  53 ++++++++++++--
+ src/user_hints.cpp                |   7 +-
+ src/variable_inference.cpp        |  36 ++++++----
+ tests/test_library_gaps.cpp       | 112 +++++++++++++++++++++++++++---
+ 12 files changed, 292 insertions(+), 72 deletions(-)
+
+diff --git a/docs/ees_import.md b/docs/ees_import.md
+index 52020ca..e86b933 100644
+--- a/docs/ees_import.md
++++ b/docs/ees_import.md
+@@ -53,7 +53,7 @@ tests them on small synthetic files (`python3 tests/test_ees_tools.py`).
+ | Content | Where EES keeps it | Extracted by `ees_extract.py` | CoolSolve counterpart |
+ |---------|-------------------|:---:|---|
+ | Equations window | Binary file, plain Windows-1252 text or RTF ("formatted equations") | ✅ all versions | `<model>.eescode` |
+-| Unit system (SI/Eng, mass/molar, °C/K, kPa/bar/Pa, deg/rad, J/kJ) | Bytes following the equations | ✅ EES 7–10 (older files: partially) | °C/K/F/R, Pa…psia, J/kJ follow `$UnitSystem`; SI, mass, degrees fixed (§6) |
++| Unit system (SI/Eng, mass/molar, °C/K, kPa/bar/Pa, deg/rad, J/kJ) | Bytes following the equations | ✅ EES 7–10 (older files: partially) | °C/K/F/R, Pa…psia, J/kJ, Mass/Molar, Deg/Rad follow `$UnitSystem`; SI fixed (§6) |
+ | Variable information: stored value, guess, lower/upper bounds, units | Fixed-size records | ✅ EES 7–10 (EES 6: best effort) | `<model>.initials` (guesses only; bounds unsupported) |
+ | Embedded Lookup tables | Grid of columns (name, units, values) | ✅ | `<model>-<table>.csv` |
+ | Parametric tables | Same grid structure, string columns allowed | ✅ | No file equivalent (GUI parametric studies) — kept as reference results |
+@@ -207,9 +207,10 @@ stale record than a CoolSolve error.
+ CoolSolve's default unit system is **SI, mass basis, °C, Pa, J, degrees for
+ trigonometric functions** — the EES setting `$UnitSystem SI MASS DEG PA C J`.
+ The `$UnitSystem` directive selects other temperature (C, K, F, R), pressure
+-(Pa, kPa, bar, MPa, atm, psia) and energy (J, kJ) units
+-([Language Reference](language_reference.md#unitsystem)); `Eng`, `Molar`,
+-`Rad`, `Btu` and `kcal` are not supported.
++(Pa, kPa, bar, MPa, atm, psia) and energy (J, kJ) units, the Mass or Molar
++basis and Deg or Rad angles
++([Language Reference](language_reference.md#unitsystem)); `Eng`, `Btu` and
++`kcal` are not supported.
+ The extractor decodes the unit settings stored in the EES file and writes them
+ as a `$UnitSystem` line at the top of the extracted `.eescode`, so that the
+ units of the original are explicit. In the ULiège collection, 288 of the 540
+@@ -219,7 +220,7 @@ and some the RAD trigonometric setting.
+ > **Rule for the library: when the EES model uses another unit system, the whole
+ > model is converted by hand, equation by equation, by the person doing the import**,
+ > so that every library model reads the same way. (A model of your own in kPa/kJ,
+-> K, bar, … runs as it is with its `$UnitSystem` line; a molar, English or radian
++> K, bar, molar, radians … runs as it is with its `$UnitSystem` line; an English
+ > model must be converted, the parser warns, `P010`, about those settings.)
+ > Do not scale results
+ > automatically, and do not wrap property calls in conversion factors: the
+diff --git a/docs/language_reference.md b/docs/language_reference.md
+index 72e4341..54fa610 100644
+--- a/docs/language_reference.md
++++ b/docs/language_reference.md
+@@ -201,8 +201,8 @@ Parser-level directives begin with `$` and span a single line:
+ 
+ #### `$UnitSystem`
+ 
+-The directive sets the units of the model, as in EES. Temperature, pressure and energy can be
+-chosen; the other units stay SI on a mass basis:
++The directive sets the units of the model, as in EES. Temperature, pressure, energy, the basis of
++the specific properties and the angle unit can be chosen; the other units stay SI:
+ 
+ ```ees
+ $UnitSystem SI Mass Deg kPa K kJ
+@@ -215,7 +215,22 @@ s = entropy(Water, T=1510, P=101.325)    "T in K, s in kJ/kg-K"
+ | temperature | `C`, `K`, `F`, `R`                            | `C`     |
+ | pressure    | `Pa`, `kPa`, `bar`, `MPa`, `atm`, `psia`      | `Pa`    |
+ | energy      | `J`, `kJ` (specific energy J/kg or kJ/kg, specific entropy and heat J/kg-K or kJ/kg-K) | `J` |
+-| system, basis, angles | `SI`, `Mass`, `Deg` (always in use) | |
++| basis       | `Mass`, `Molar` (specific properties per kg or per kmol) | `Mass` |
++| angles      | `Deg`, `Rad` (`sin`, `cos`, `tan`, `arcsin`, `arccos`, `arctan`, `atan2`) | `Deg` |
++| system      | `SI` (always in use) | |
++
++**Molar basis.** With `Molar`, the property functions take and return enthalpy, internal energy,
++entropy, cp and cv per kmol (J/kmol, kJ/kmol-K, …), the density in kmol/m³ and the volume in m³/kmol,
++through the molar mass of the fluid; `molarmass()` stays in kg/kmol and `LowerHeatingValue` /
++`HigherHeatingValue` are per kmol of fuel. A combustion balance then needs no `molarmass()` factors:
++
++```ees
++$UnitSystem SI Molar Deg kPa K kJ
++S_r = entropy(C3H8,T=298.15,P=101.325) + 10*entropy(O2,T=298.15,P=101.325*0.21) + 37.6*entropy(N2,T=298.15,P=101.325*0.79)
++```
++
++Humid air (`AirH2O`), `NH3H2O` and the incompressibles have no single molar mass: a property call of
++these fluids is an error on a molar basis. `CALL NASA` is per kmol on either basis.
+ 
+ - Every argument and result of the property functions (`T=`, `P=`, `h=`, `s=`, …), the guesses that
+   CoolSolve makes for the unknown properties, the procedures of the property library (`CALL NASA`,
+@@ -226,13 +241,13 @@ s = entropy(Water, T=1510, P=101.325)    "T in K, s in kJ/kg-K"
+   A setting that is left out keeps its default (that of the `unitSystem` key of `coolsolve.conf`, else
+   °C, Pa, J): `$UnitSystem kPa` changes only the pressure. When several directives are read, each
+   applies its settings on top of the earlier ones.
+-- `Eng`, `Molar`, `Rad`, `Btu` and `kcal` are not supported. The parser warns (`P010`, at the line
+-  of the directive), names them with what CoolSolve does instead, and the model is solved in the
+-  units it supports:
++- `Eng`, `Btu` and `kcal` are not supported. The parser warns (`P010`, at the line of the
++  directive), names them with what CoolSolve does instead, and the model is solved in the units it
++  supports:
+ 
+ ```
+-warning (line 1): $UnitSystem SI Molar Deg kPa C kJ: CoolSolve does not support Molar (CoolSolve works
+-on a mass basis). The model is solved in SI Mass Deg kPa C kJ (docs/language_reference.md, $UnitSystem)
++warning (line 1): $UnitSystem SI Mass Deg kPa C kcal: CoolSolve does not support kcal (energies are read
++in J). The model is solved in SI Mass Deg kPa C J (docs/language_reference.md, $UnitSystem)
+ ```
+ 
+ - A word that is none of these settings is named in the same warning
+@@ -594,7 +609,7 @@ END
+ |:-----------------------------------|:--------------------------------------------|
+ | `CONVERT('from', 'to')`            | Conversion factor so `1 [from] = factor [to]` |
+ | `CONVERTTEMP('from', 'to', T)`     | Convert a temperature value between the scales `C`, `K`, `F`, `R` |
+-| `UNITSYSTEM('setting')`            | 1 if the unit setting is in use, 0 otherwise (`'SI'`, `'Eng'`, `'Mass'`, `'Molar'`, `'Deg'`, `'Rad'`, `'C'`, `'K'`, `'F'`, `'R'`, `'Pa'`, `'kPa'`, `'bar'`, `'MPa'`, `'psia'`, `'atm'`, `'J'`, `'kJ'`, `'Btu'`, `'kcal'`) — CoolSolve always answers 1 for `SI`, `Mass`, `Deg`, and for the temperature, pressure and energy of the model (`C`, `Pa`, `J` by default) |
++| `UNITSYSTEM('setting')`            | 1 if the unit setting is in use, 0 otherwise (`'SI'`, `'Eng'`, `'Mass'`, `'Molar'`, `'Deg'`, `'Rad'`, `'C'`, `'K'`, `'F'`, `'R'`, `'Pa'`, `'kPa'`, `'bar'`, `'MPa'`, `'psia'`, `'atm'`, `'J'`, `'kJ'`, `'Btu'`, `'kcal'`) — CoolSolve always answers 1 for `SI`, and for the basis, angles, temperature, pressure and energy of the model (`Mass`, `Deg`, `C`, `Pa`, `J` by default) |
+ 
+ `UNITSYSTEM` lets EES library routines check the unit settings they were
+ written for. It reports the units of the model: the defaults, or those of its
+diff --git a/examples/coolsolve.conf b/examples/coolsolve.conf
+index 01345e8..bb33707 100644
+--- a/examples/coolsolve.conf
++++ b/examples/coolsolve.conf
+@@ -19,7 +19,8 @@
+ # --- Unit system ---
+ # Units of the models of this folder that have no $UnitSystem directive (and those a directive
+ # starts from): the settings of $UnitSystem, temperature C, K, F or R, pressure Pa, kPa, bar, MPa,
+-# atm or psia, energy J or kJ (default: SI Mass Deg Pa C J). Example: unitSystem = K kPa kJ
++# atm or psia, energy J or kJ, basis Mass or Molar, angles Deg or Rad (default: SI Mass Deg Pa C J).
++# Example: unitSystem = Molar K kPa kJ
+ # unitSystem = SI Mass Deg Pa C J
+ 
+ # --- Main iteration ---
+diff --git a/include/coolsolve/autodiff_node.h b/include/coolsolve/autodiff_node.h
+index 876f9c5..7559b35 100644
+--- a/include/coolsolve/autodiff_node.h
++++ b/include/coolsolve/autodiff_node.h
+@@ -428,9 +428,9 @@ inline ADValue operator/(double c, const ADValue& x) {
+ // A type alias for math functions that work with ADValues
+ using ADFunction = std::function<ADValue(const std::vector<ADValue>&)>;
+ 
+-// Registry of standard math functions (sin, cos, etc.)
++// Registry of standard math functions (sin, cos, etc.). Trig angles are in degrees, or radians if `radians`.
+ ADValue evaluateStandardFunction(const std::string& funcName, 
+-                                  const std::vector<ADValue>& args);
++                                  const std::vector<ADValue>& args, bool radians = false);
+ 
+ /**
+  * @brief Darcy friction factor of the Colebrook-White equation (built-in procedure `Colebrook`).
+diff --git a/include/coolsolve/units.h b/include/coolsolve/units.h
+index 2e5cd59..429a2a8 100644
+--- a/include/coolsolve/units.h
++++ b/include/coolsolve/units.h
+@@ -40,14 +40,27 @@ struct UnitSystem {
+     std::string specific_entropy = "J/kg-K";
+     std::string density = "kg/m^3";
+     std::string specific_volume = "m^3/kg";
++    // Specific-property basis, "Mass" or "Molar". The fields above stay per kg; on a molar basis the property
++    // functions scale by the fluid's molar mass, and displayUnit() gives the per-kmol label.
++    std::string basis = "Mass";
++    std::string angle = "Deg";   ///< "Deg" or "Rad": the angles of the trigonometric functions
++
++    bool molar() const { return basis == "Molar"; }
++    bool radians() const { return angle == "Rad"; }
+ };
+ 
++/// The unit shown for a quantity of `type`: per kmol on a molar basis, "" if dimensionless.
++std::string displayUnit(UnitType type, const UnitSystem& units);
++
++/// Splits a per-kmol unit (kJ/kmol, kmol/m^3, ...) into its per-kg unit and the power p of the molar mass M,
++/// with value per kmol = value per kg * M^p. Returns false for a unit that is not per kmol.
++bool massBasisUnit(const std::string& unit, std::string& massUnit, int& power);
++
+ /**
+  * @brief `UNITSYSTEM('setting')` of EES: whether that unit setting is the one in use.
+  *
+- * CoolSolve works in SI on a mass basis with angles in degrees (`SI`, `Mass`, `Deg`
+- * are always in use, `Eng`, `Molar`, `Rad` never); temperature, pressure and energy
+- * follow `units`. Shared by the `UNITSYSTEM()` function (evaluator) and the
++ * CoolSolve works in SI (`SI` always in use, `Eng` never); the basis (Mass/Molar),
++ * the angles (Deg/Rad), temperature, pressure and energy follow `units`. Shared by the `UNITSYSTEM()` function (evaluator) and the
+  * `$IF UNITSYSTEM('XX')` directive (parser).
+  * @throws std::runtime_error for an unknown setting.
+  */
+@@ -67,9 +80,10 @@ std::string unitSettingReplacement(const std::string& setting, const UnitSystem&
+ 
+ /**
+  * @brief Applies one `$UnitSystem` setting (e.g. `kPa`) to `units`. Supported:
++ *  - basis `Mass`, `Molar`; angles `Deg`, `Rad`;
+  *  - temperature `C`, `K`, `F`, `R`; pressure `Pa`, `kPa`, `bar`, `MPa`, `atm`, `psia`; energy `J`, `kJ`;
+- *  - `SI`, `Mass`, `Deg` (always in use).
+- * @return false for an unsupported setting (`Eng`, `Molar`, `Rad`, `Btu`, `kcal`), leaving `units` unchanged.
++ *  - `SI` (always in use).
++ * @return false for an unsupported setting (`Eng`, `Btu`, `kcal`), leaving `units` unchanged.
+  * @throws std::runtime_error for an unknown setting, as unitSettingActive.
+  */
+ bool applyUnitSetting(const std::string& setting, UnitSystem& units);
+@@ -82,7 +96,7 @@ bool applyUnitSetting(const std::string& setting, UnitSystem& units);
+ void applyUnitSettings(const std::string& settings, UnitSystem& units, std::string* unsupported = nullptr,
+                        std::string* unknown = nullptr);
+ 
+-/// The settings of `units` written as a `$UnitSystem` directive would write them: `SI Mass Deg Pa C J`.
++/// The settings of `units` written as a `$UnitSystem` directive would write them: `SI Mass Deg Pa C J`, `SI Molar Rad kPa K kJ`.
+ std::string describeUnitSystem(const UnitSystem& units);
+ 
+ /**
+diff --git a/src/autodiff_node.cpp b/src/autodiff_node.cpp
+index a260bc1..37884d6 100644
+--- a/src/autodiff_node.cpp
++++ b/src/autodiff_node.cpp
+@@ -136,7 +136,7 @@ ADValue colebrookFrictionFactor(const ADValue& re, const ADValue& rr) {
+ // ============================================================================
+ 
+ ADValue evaluateStandardFunction(const std::string& funcName, 
+-                                  const std::vector<ADValue>& args) {
++                                  const std::vector<ADValue>& args, bool radians) {
+     // Convert function name to lowercase for case-insensitive matching
+     std::string name = funcName;
+     std::transform(name.begin(), name.end(), name.begin(), ::tolower);
+@@ -234,9 +234,9 @@ ADValue evaluateStandardFunction(const std::string& funcName,
+     if (args.size() == 1) {
+         const ADValue& x = args[0];
+         
+-        // EES convention: trig functions use degrees
+-        constexpr double deg2rad = 3.14159265358979323846 / 180.0;
+-        constexpr double rad2deg = 180.0 / 3.14159265358979323846;
++        // EES convention: trig functions use degrees, or radians with $UnitSystem ... Rad
++        const double deg2rad = radians ? 1.0 : 3.14159265358979323846 / 180.0;
++        const double rad2deg = radians ? 1.0 : 180.0 / 3.14159265358979323846;
+         
+         if (name == "sin") { ADValue xrad = x * ADValue::constant(deg2rad, x.gradient.size()); return sin(xrad); }
+         if (name == "cos") { ADValue xrad = x * ADValue::constant(deg2rad, x.gradient.size()); return cos(xrad); }
+@@ -303,10 +303,10 @@ ADValue evaluateStandardFunction(const std::string& funcName,
+         }
+         if (name == "atan2") {
+             // atan2(y, x) = atan(y/x) with proper quadrant handling
+-            // Returns result in degrees (EES convention)
+-            double val = std::atan2(x.value, y.value) * 180.0 / 3.14159265358979323846;
++            // Returns result in degrees (EES convention), or in radians with $UnitSystem ... Rad
++            const double rad2deg = radians ? 1.0 : 180.0 / 3.14159265358979323846;
++            double val = std::atan2(x.value, y.value) * rad2deg;
+             double denom = x.value * x.value + y.value * y.value;
+-            double rad2deg = 180.0 / 3.14159265358979323846;
+             ADValue z(val, x.gradient.size());
+             for (size_t i = 0; i < z.gradient.size(); ++i) {
+                 z.gradient[i] = rad2deg * (y.value * x.gradient[i] - x.value * y.gradient[i]) / denom;
+diff --git a/src/evaluator.cpp b/src/evaluator.cpp
+index a8886e4..f721c0b 100644
+--- a/src/evaluator.cpp
++++ b/src/evaluator.cpp
+@@ -1069,6 +1069,11 @@ std::string ExpressionEvaluator::evaluateString(const ExprPtr& expr) {
+                 else if (lk == "h") siv = UnitConverter::toSI(raw, UnitType::SpecificEnergy, units.specific_energy);
+                 else if (lk == "s") siv = UnitConverter::toSI(raw, UnitType::SpecificEntropy, units.specific_entropy);
+                 else if (lk == "d" || lk == "rho") siv = UnitConverter::toSI(raw, UnitType::Density, units.density);
++                if (units.molar() && (lk == "h" || lk == "s" || lk == "d" || lk == "rho")) {   // per kmol -> per kg
++                    auto st = g_abstractStateCache.getOrCreate(coolpropConfig_->getBackendString(), fluid->getCoolPropName());
++                    const double m = st->molar_mass() * KG_PER_KMOL;
++                    siv = (lk == "h" || lk == "s") ? siv / m : siv * m;
++                }
+                 stateSI[lk] = siv;
+             }
+             if (stateSI.size() != 2) {
+@@ -1298,7 +1303,7 @@ static bool reachesStandardFunction(const FunctionCall& func, const FunctionTabl
+         std::vector<ADValue> args;
+         args.reserve(func.args.size());
+         for (const auto& arg : func.args) args.push_back(evaluate(arg));
+-        return evaluateStandardFunction(func.name, args);
++        return evaluateStandardFunction(func.name, args, coolpropConfig_->units.radians());
+     }
+ 
+     // The dispatch by name: a function treated here by its name is listed in isFunctionTreatedByName
+@@ -1365,8 +1370,10 @@ static bool reachesStandardFunction(const FunctionCall& func, const FunctionTabl
+         if (const std::string why = heatingValues(*fuel, values); !why.empty())
+             throw std::runtime_error(func.name + "(" + fuelName + "): " + why);
+         const double perKg = name == "lowerheatingvalue" ? values.lowerPerKg() : values.higherPerKg();
+-        return ADValue::constant(UnitConverter::fromSI(perKg, UnitType::SpecificEnergy, coolpropConfig_->units.specific_energy),
+-                                 numVariables_);
++        // per kmol of fuel on a molar basis ($UnitSystem ... Molar)
++        const double basisFactor = coolpropConfig_->units.molar() ? values.molarMass : 1.0;
++        return ADValue::constant(UnitConverter::fromSI(perKg, UnitType::SpecificEnergy, coolpropConfig_->units.specific_energy) *
++                                 basisFactor, numVariables_);
+     }
+ 
+     // X_LIBR, H_LIBR, T_LIBR and P_LIBR('SI', ...): lithium bromide - water solution (ASHRAE correlations), and the EES
+@@ -1465,7 +1472,7 @@ static bool reachesStandardFunction(const FunctionCall& func, const FunctionTabl
+         return ADValue::constant(3.14159265358979323846, numVariables_);
+     }
+ 
+-    return evaluateStandardFunction(func.name, args);
++    return evaluateStandardFunction(func.name, args, coolpropConfig_->units.radians());
+ }
+ 
+ ExpressionEvaluator ExpressionEvaluator::makeBodyEvaluator(const char* kind, const std::string& name) const {
+@@ -1571,6 +1578,9 @@ static void requireHumidAirInputs(const std::map<std::string, ADValue>& inputs)
+ ADValue ExpressionEvaluator::evaluateHumidAirProperty(const std::string& funcName, const std::string& label,
+                                                       const std::string& fluidName,
+                                                       const std::map<std::string, ADValue>& inputs) {
++    if (coolpropConfig_->units.molar())
++        throw std::runtime_error(label + "(" + fluidName + "): the molar basis ($UnitSystem ... Molar) is not supported for "
++                                 "humid air, whose composition varies: use Mass for this model");
+     const UnitSystem& units = coolpropConfig_->units;
+     std::vector<std::string> inputNamesList;
+     std::vector<ADValue> inputValues;
+@@ -1997,6 +2007,13 @@ ADValue ExpressionEvaluator::evaluateCoolPropFunction(const FunctionCall& func)
+         inputs[lowerArgName] = evaluate(argExpr);
+     }
+     
++    // No molar basis for mixtures of variable composition (no single molar mass)
++    if (coolpropConfig_->units.molar() &&
++        (fluid->getType() == FluidType::AmmoniaWater || fluid->getType() == FluidType::HumidAir) &&
++        funcName != "molarmass" && funcName != "mm")
++        throw std::runtime_error(func.name + "(" + eesFluidName + "): the molar basis ($UnitSystem ... Molar) is not "
++                                 "supported for " + eesFluidName + ", whose composition varies: use Mass for this model");
++
+     // The ammonia-water mixture NH3H2O has its own property model (src/evaluator_nh3h2o.cpp)
+     if (fluid->getType() == FluidType::AmmoniaWater) return evaluateAmmoniaWaterFunction(func, funcName, inputs);
+ 
+@@ -2495,6 +2512,33 @@ ADValue ExpressionEvaluator::evaluateCoolPropFunction(const FunctionCall& func)
+         }
+     }
+     
++    // Molar basis: inputs are converted per kg here, the result per kmol in postProcess
++    // (value per kmol = value per kg * molarFactor).
++    double molarMass = 1.0;   // kg/kmol
++    if (units.molar()) {
++        if (fluid->getType() == FluidType::Incompressible)
++            throw std::runtime_error(func.name + "(" + eesFluidName + "): an incompressible fluid has no molar mass in "
++                                     "CoolProp, so the molar basis ($UnitSystem ... Molar) cannot be used with it");
++        if (fluid->getType() == FluidType::IdealGas) {
++            molarMass = idealGasMolarMass(cpFluidName) * KG_PER_KMOL;
++        } else {
++            auto state = g_abstractStateCache.getOrCreate(coolpropConfig_->getBackendString(), cpFluidName);
++            molarMass = state->molar_mass() * KG_PER_KMOL;
++        }
++        if (!(molarMass > 0.0) || !std::isfinite(molarMass))
++            throw std::runtime_error(func.name + "(" + eesFluidName + "): no molar mass for the molar basis");
++    }
++    auto molarFactor = [&](UnitType t, bool isVolume) -> double {
++        if (!units.molar()) return 1.0;
++        if (t == UnitType::SpecificEnergy || t == UnitType::SpecificEntropy || t == UnitType::SpecificHeat) return molarMass;
++        if (t == UnitType::Density) return isVolume ? molarMass : 1.0 / molarMass;
++        return 1.0;
++    };
++    // a `v=` input was inverted above: it is a molar density here
++    const double in1PerKg = 1.0 / molarFactor(type1, false), in2PerKg = 1.0 / molarFactor(type2, false);
++    val1 *= in1PerKg;
++    val2 *= in2PerKg;
++
+     val1 = UnitConverter::toSI(val1, type1, 
+         type1 == UnitType::Temperature ? units.temperature : 
+         type1 == UnitType::Pressure ? units.pressure :
+@@ -2667,10 +2711,14 @@ ADValue ExpressionEvaluator::evaluateCoolPropFunction(const FunctionCall& func)
+             dResult_dFraction *= -invDensity2;
+         }
+         
++        // Molar basis: scale the result per kmol
++        const double outMolar = molarFactor(outputInfo.unitType, lowerFuncName == "volume");
++        result *= outMolar;
++
+         // Apply unit scale factors to derivatives
+-        double outScale = getScale(outputInfo.unitType, unitStringFor(outputInfo.unitType), false);
+-        double in1Scale = getScale(type1, unitStringFor(type1), true);
+-        double in2Scale = getScale(type2, unitStringFor(type2), true);
++        double outScale = getScale(outputInfo.unitType, unitStringFor(outputInfo.unitType), false) * outMolar;
++        double in1Scale = getScale(type1, unitStringFor(type1), true) * in1PerKg;
++        double in2Scale = getScale(type2, unitStringFor(type2), true) * in2PerKg;
+         dResult_dInput1 *= outScale * in1Scale;
+         dResult_dInput2 *= outScale * in2Scale;
+         dResult_dFraction *= outScale;
+diff --git a/src/integral/integral_solver.cpp b/src/integral/integral_solver.cpp
+index 3c29408..9da6d09 100644
+--- a/src/integral/integral_solver.cpp
++++ b/src/integral/integral_solver.cpp
+@@ -326,7 +326,8 @@ double IntegralSolver::evalBaseExpr(
+         std::vector<ADValue> args;
+         for (const auto& a : expr->as<FunctionCall>().args)
+             args.push_back(ADValue::constant(evalBaseExpr(a, vars), 0));
+-        return evaluateStandardFunction(expr->as<FunctionCall>().name, args).value;
++        return evaluateStandardFunction(expr->as<FunctionCall>().name, args,
++                                        solverOpts_.coolpropConfig.units.radians()).value;
+     }
+     return 0.0;
+ }
+diff --git a/src/units.cpp b/src/units.cpp
+index 8d9a9b7..227137c 100644
+--- a/src/units.cpp
++++ b/src/units.cpp
+@@ -369,8 +369,10 @@ double convertTemperature(double value, const std::string& from, const std::stri
+ 
+ bool unitSettingActive(const std::string& setting, const UnitSystem& units) {
+     const std::string s = normalize(setting);
+-    if (s == "si" || s == "mass" || s == "deg") return true;
+-    if (s == "eng" || s == "molar" || s == "rad") return false;
++    if (s == "si") return true;
++    if (s == "eng") return false;
++    if (s == "mass" || s == "molar") return normalize(units.basis) == s;
++    if (s == "deg" || s == "rad") return normalize(units.angle) == s;
+     for (const char* t : {"c", "k", "f", "r"})
+         if (s == t) return normalize(units.temperature) == s;
+     for (const char* p : {"pa", "kpa", "mpa", "bar", "psia", "atm"})
+@@ -385,8 +387,8 @@ std::string unitSettingReplacement(const std::string& setting, const UnitSystem&
+     if (unitSettingActive(setting, units)) return "";   // throws for an unknown setting
+     const std::string s = normalize(setting);
+     if (s == "eng") return "CoolSolve works in SI";
+-    if (s == "molar") return "CoolSolve works on a mass basis";
+-    if (s == "rad") return "angles are read in degrees";
++    if (s == "mass" || s == "molar") return "the specific properties are per " + std::string(units.molar() ? "kmol" : "kg");
++    if (s == "deg" || s == "rad") return std::string("angles are read in ") + (units.radians() ? "radians" : "degrees");
+     for (const char* t : {"c", "k", "f", "r"})
+         if (s == t) return std::string("temperatures are read in ") + (normalize(units.temperature) == "k" ? "" : "°") + units.temperature;
+     for (const char* p : {"pa", "kpa", "mpa", "bar", "psia", "atm"})
+@@ -396,8 +398,16 @@ std::string unitSettingReplacement(const std::string& setting, const UnitSystem&
+ 
+ bool applyUnitSetting(const std::string& setting, UnitSystem& units) {
+     const std::string s = normalize(setting);
+-    if (s == "si" || s == "mass" || s == "deg") return true;
+-    if (s == "eng" || s == "molar" || s == "rad" || s == "btu" || s == "kcal") return false;
++    if (s == "si") return true;
++    if (s == "eng" || s == "btu" || s == "kcal") return false;
++    if (s == "mass" || s == "molar") {
++        units.basis = s == "mass" ? "Mass" : "Molar";
++        return true;
++    }
++    if (s == "deg" || s == "rad") {
++        units.angle = s == "deg" ? "Deg" : "Rad";
++        return true;
++    }
+     // canonical spellings, as UnitConverter expects them
+     static const std::map<std::string, std::string> temperatures = {{"c", "C"}, {"k", "K"}, {"f", "F"}, {"r", "R"}};
+     static const std::map<std::string, std::string> pressures = {
+@@ -438,7 +448,36 @@ void applyUnitSettings(const std::string& settings, UnitSystem& units, std::stri
+ }
+ 
+ std::string describeUnitSystem(const UnitSystem& units) {
+-    return "SI Mass Deg " + units.pressure + " " + units.temperature + " " + units.energy;
++    return "SI " + units.basis + " " + units.angle + " " + units.pressure + " " + units.temperature + " " + units.energy;
++}
++
++std::string displayUnit(UnitType type, const UnitSystem& units) {
++    const std::string perKmol = units.molar() ? "kmol" : "kg";
++    switch (type) {
++        case UnitType::Temperature: return units.temperature;
++        case UnitType::Pressure: return units.pressure;
++        case UnitType::SpecificEnergy: return units.energy + "/" + perKmol;
++        case UnitType::SpecificEntropy:
++        case UnitType::SpecificHeat: return units.energy + "/" + perKmol + "-K";
++        case UnitType::Density: return units.molar() ? "kmol/m^3" : units.density;
++        case UnitType::SpecificVolume: return units.molar() ? "m^3/kmol" : units.specific_volume;
++        case UnitType::Viscosity: return units.viscosity;
++        case UnitType::Conductivity: return units.conductivity;
++        default: return "";
++    }
++}
++
++bool massBasisUnit(const std::string& unit, std::string& massUnit, int& power) {
++    if (unit == "kmol/m^3" || unit == "kmol/m3") {
++        massUnit = "kg/m^3";
++        power = -1;
++        return true;
++    }
++    const size_t at = unit.find("/kmol");
++    if (at == std::string::npos) return false;
++    massUnit = unit.substr(0, at) + "/kg" + unit.substr(at + 5);   // J/kmol-K -> J/kg-K, m^3/kmol -> m^3/kg
++    power = 1;
++    return true;
+ }
+ 
+ double UnitConverter::toSI(double value, UnitType type, const std::string& unit) {
+diff --git a/src/user_hints.cpp b/src/user_hints.cpp
+index 36d78c6..e597f62 100644
+--- a/src/user_hints.cpp
++++ b/src/user_hints.cpp
+@@ -29,16 +29,19 @@ static bool isTemperatureCelsius(const UnitSystem& units) {
+ }
+ 
+ static bool isSpecificEnergyJkg(const UnitSystem& units) {
++    if (units.molar()) return false;   // per kmol: the sizes of the hints do not apply
+     const std::string u = lowerCopy(units.specific_energy);
+     return u.empty() || u == "j/kg";
+ }
+ 
+ static bool isSpecificEntropyJkgK(const UnitSystem& units) {
++    if (units.molar()) return false;
+     const std::string u = lowerCopy(units.specific_entropy);
+     return u.empty() || u == "j/kg-k" || u == "j/kgk";
+ }
+ 
+ static bool isDensityKgm3(const UnitSystem& units) {
++    if (units.molar()) return false;
+     const std::string u = lowerCopy(units.density);
+     return u.empty() || u == "kg/m^3" || u == "kg/m3";
+ }
+@@ -371,8 +374,8 @@ void warnLiBrSolutionCaloric(DiagnosticCollector* diag) {
+ std::string coolPropUnitsReminder(const UnitSystem& units) {
+     return " (units of the model: T in " + units.temperature +
+            ", P in " + units.pressure +
+-           ", H in " + units.specific_energy +
+-           ", S in " + units.specific_entropy + ")";
++           ", H in " + displayUnit(UnitType::SpecificEnergy, units) +
++           ", S in " + displayUnit(UnitType::SpecificEntropy, units) + ")";
+ }
+ 
+ std::string unknownFluidErrorMessage(const std::string& eesFluidName) {
+diff --git a/src/variable_inference.cpp b/src/variable_inference.cpp
+index ae54ec7..929a2e1 100644
+--- a/src/variable_inference.cpp
++++ b/src/variable_inference.cpp
+@@ -91,19 +91,9 @@ namespace {
+         return (code == "D" || code == kVolumeCode) ? "V" : code;
+     }
+ 
++    /// The unit of an inferred variable: that of the model, per kmol on a molar basis (displayUnit).
+     std::string getUnitString(UnitType type, const UnitSystem& units) {
+-        switch (type) {
+-            case UnitType::Temperature: return units.temperature;
+-            case UnitType::Pressure: return units.pressure;
+-            case UnitType::SpecificEnergy: return units.specific_energy;
+-            case UnitType::SpecificEntropy: return units.specific_entropy;
+-            case UnitType::Density: return units.density;
+-            case UnitType::SpecificVolume: return units.specific_volume;
+-            case UnitType::Viscosity: return units.viscosity;
+-            case UnitType::Conductivity: return units.conductivity;
+-            case UnitType::SpecificHeat: return units.specific_heat;
+-            default: return "";
+-        }
++        return displayUnit(type, units);
+     }
+ 
+     // recursive visitor to find function calls
+@@ -229,6 +219,21 @@ void inferVariables(IR& ir, const UnitSystem& units) {
+     }
+ }
+ 
++/// `valSI` (per kg) in `unit`; a per-kmol unit is scaled by the molar mass of `cpFluid` (left per kg if unknown).
++static double guessInUnit(double valSI, UnitType type, const std::string& unit, const std::string& cpFluid, bool idealGas) {
++    std::string massUnit;
++    int power = 0;
++    if (!massBasisUnit(unit, massUnit, power)) return UnitConverter::fromSI(valSI, type, unit);
++    const double value = UnitConverter::fromSI(valSI, type, massUnit);
++    double m = 0.0;
++    try {
++        m = idealGas ? idealGasMolarMass(cpFluid) * 1000.0 : CoolProp::PropsSI("M", "T", 300, "P", 101325, cpFluid) * 1000.0;
++    } catch (...) {
++        return value;
++    }
++    return std::isfinite(m) && m > 0.0 ? value * std::pow(m, power) : value;
++}
++
+ // Helper to try computing a property value at given conditions
+ // Returns true if successful, false otherwise
+ static bool tryComputeProperty(const std::string& cpFluid, const std::string& prop,
+@@ -313,8 +318,8 @@ std::optional<double> computeThermoGuessAt(const std::string& inferredFluid,
+     if (propMap->unitType == UnitType::SpecificEnergy)  valSI += ref.h_offset;
+     if (propMap->unitType == UnitType::SpecificEntropy) valSI += ref.s_offset;
+ 
+-    return UnitConverter::fromSI(valSI, propMap->unitType, units.empty()
+-        ? getUnitString(propMap->unitType, defaultUnits) : units);
++    return guessInUnit(valSI, propMap->unitType, units.empty() ? getUnitString(propMap->unitType, defaultUnits) : units,
++                       cpFluid, fluid->getType() == FluidType::IdealGas);
+ }
+ 
+ void initializeVariables(IR& ir) {
+@@ -416,7 +421,8 @@ void initializeVariables(IR& ir) {
+                         if (propMap->unitType == UnitType::SpecificEntropy) {
+                             valSI += fluid->getReferenceState().s_offset;
+                         }
+-                        value = UnitConverter::fromSI(valSI, propMap->unitType, info.units);
++                        value = guessInUnit(valSI, propMap->unitType, info.units, cpFluid,
++                                            fluid->getType() == FluidType::IdealGas);
+                     } else {
+                         value = valSI;
+                     }
+diff --git a/tests/test_library_gaps.cpp b/tests/test_library_gaps.cpp
+index 770d5e3..ff90e85 100644
+--- a/tests/test_library_gaps.cpp
++++ b/tests/test_library_gaps.cpp
+@@ -550,7 +550,7 @@ TEST_CASE("CS-BUG-SINGLE-INPUT-PAIR: user-supplied pressures are still checked",
+ 
+ TEST_CASE("CS-GAP-UNITSYSTEM-FUNC: unit-system guards of EES library routines", "[library-gaps][unitsystem]") {
+     // The guards of the ULiege combustion library (CombCmHn_SI_PNG2003_V2.LIB), uncommented:
+-    // CoolSolve works in degrees Celsius on a mass basis, so neither guard fires.
++    // With the default units (degrees Celsius, mass basis) neither guard fires.
+     auto run = runModel(R"(
+ FUNCTION g(x)
+   IF (unitsystem('K')=1)  THEN CALL error('Please, set C for temperature units!')
+@@ -2932,7 +2932,7 @@ $ENDIF
+ }
+ 
+ TEST_CASE("CS-GAP-IF-DIRECTIVE: UNITSYSTEM and INTEGRALTABLE conditions", "[library-gaps][if-directive]") {
+-    // CoolSolve: SI, mass basis, degrees, C, Pa, J (as the UNITSYSTEM() function)
++    // The default units: SI, mass basis, degrees, C, Pa, J (as the UNITSYSTEM() function)
+     auto run = runModel(R"(
+ $IF UNITSYSTEM('SI')
+ u1 = 1
+@@ -20458,12 +20458,9 @@ u_Molar = unitsystem('Molar')
+ 
+ TEST_CASE("CS-GAP-UNITSYSTEM: the settings CoolSolve does not support are named in a warning",
+           "[library-gaps][unitsystem]") {
+-    CHECK(unitSystemWarningOf("$UnitSystem SI Molar Deg Pa C J\nx = 1\n") ==
+-          "1: " + unitSystemMessage("SI Molar Deg Pa C J", "CoolSolve does not support Molar (CoolSolve works on a mass basis)",
+-                                    "SI Mass Deg Pa C J"));
+-    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Rad Pa C J\nx = 1\n") ==
+-          "1: " + unitSystemMessage("SI Mass Rad Pa C J", "CoolSolve does not support Rad (angles are read in degrees)",
+-                                    "SI Mass Deg Pa C J"));
++    // Molar and Rad are supported: no warning
++    CHECK(unitSystemWarningOf("$UnitSystem SI Molar Deg Pa C J\nx = 1\n") == "");
++    CHECK(unitSystemWarningOf("$UnitSystem SI Mass Rad Pa C J\nx = 1\n") == "");
+     // Eng: the temperature and pressure settings are applied, Eng and Btu are not
+     CHECK(unitSystemWarningOf("$UnitSystem Eng Mass Deg F psia Btu\nx = 1\n") ==
+           "1: " + unitSystemMessage("Eng Mass Deg F psia Btu",
+@@ -20477,9 +20474,9 @@ TEST_CASE("CS-GAP-UNITSYSTEM: the settings CoolSolve does not support are named
+           "1: " + unitSystemMessage("SI Mass Deg kPa C kJ furlong", "'furlong' is not a unit setting CoolSolve knows",
+                                     "SI Mass Deg kPa C kJ"));
+     // a warning is not an error: the model is solved in the units that are supported
+-    auto run = runModel("$UnitSystem SI Molar Deg kPa C kJ\nh = enthalpy(Water, T=25, P=100)\n");
++    auto run = runModel("$UnitSystem SI Mass Deg kPa C kJ kcal\nh = enthalpy(Water, T=25, P=100)\n");
+     REQUIRE(run.solveOk);
+-    CHECK(anyContains(run.warnings, "CoolSolve does not support Molar"));
++    CHECK(anyContains(run.warnings, "CoolSolve does not support kcal"));
+     CHECK_THAT(run["h"], WithinRel(CoolProp::PropsSI("H", "T", 298.15, "P", 1e5, "Water") / 1000, 1e-9));
+ }
+ 
+@@ -20554,6 +20551,101 @@ TEST_CASE("CS-GAP-UNIT-LABEL: a unit annotation labels the variable it sets", "[
+     CHECK_THAT(run["c"], WithinAbs(299.0, 1e-12));
+ }
+ 
++TEST_CASE("CS-GAP-UNITSYSTEM-MOLAR: the specific properties per kmol", "[library-gaps][unitsystem]") {
++    const auto run = runModel(R"($UnitSystem SI Molar Deg kPa K kJ
++h = enthalpy(Water, T=400, P=100)
++s = entropy(Water, T=400, P=100)
++u = intenergy(Water, T=400, P=100)
++cp = cp(N2, T=300, P=100)
++rho = density(Water, T=400, P=100)
++v = volume(Water, T=400, P=100)
++T_h = temperature(Water, h=h, P=100)
++T_v = temperature(Water, v=v, P=100)
++M = molarmass(Water)
++LHV = LowerHeatingValue(CH4)
++)");
++    INFO(run.message);
++    REQUIRE(run.solveOk);
++    CHECK(run.verified);
++    const double m = CoolProp::PropsSI("M", "T", 300, "P", 1e5, "Water") * 1000;   // kg/kmol
++    CHECK_THAT(run["h"], WithinRel(CoolProp::PropsSI("H", "T", 400, "P", 1e5, "Water") / 1000 * m, 1e-9));
++    CHECK_THAT(run["s"], WithinRel(CoolProp::PropsSI("S", "T", 400, "P", 1e5, "Water") / 1000 * m, 1e-9));
++    CHECK_THAT(run["u"], WithinRel(CoolProp::PropsSI("U", "T", 400, "P", 1e5, "Water") / 1000 * m, 1e-9));
++    CHECK_THAT(run["rho"], WithinRel(CoolProp::PropsSI("D", "T", 400, "P", 1e5, "Water") / m, 1e-9));   // kmol/m^3
++    CHECK_THAT(run["v"], WithinRel(m / CoolProp::PropsSI("D", "T", 400, "P", 1e5, "Water"), 1e-9));     // m^3/kmol
++    CHECK_THAT(run["T_h"], WithinRel(400.0, 1e-8));   // an input per kmol
++    CHECK_THAT(run["T_v"], WithinRel(400.0, 1e-8));
++    CHECK_THAT(run["M"], WithinRel(m, 1e-12));        // the molar mass is the same on both bases
++    CHECK_THAT(run["cp"], WithinRel(29.13, 2e-3));    // N2, kJ/kmol-K
++    CHECK_THAT(run["LHV"], WithinRel(802562.0, 1e-3));   // kJ/kmol of CH4
++    CHECK(run.units.at("h") == "kJ/kmol");
++    CHECK(run.units.at("s") == "kJ/kmol-K");
++    CHECK(run.units.at("rho") == "kmol/m^3");
++    CHECK(run.units.at("v") == "m^3/kmol");
++}
++
++TEST_CASE("CS-GAP-UNITSYSTEM-MOLAR: the combustion entropy balance without molar masses", "[library-gaps][unitsystem]") {
++    const std::string balance =
++        "S_r = M1*entropy(C3H8,T=T_r,P=P_r)+10*M2*entropy(O2,T=T_r,P=P_r*.21)+37.6*M3*entropy(N2,T=T_r,P=P_r*.79)\n"
++        "S_p = 4*M4*entropy(H2O,T=T_p,P=P_p*4/49.6)+3*M5*entropy(CO2,T=T_p,P=P_p*3/49.6)+5*M2*entropy(O2,T=T_p,P=P_p*5/49.6)"
++        "+37.6*M3*entropy(N2,T=T_p,P=P_p*37.6/49.6)\nSig = S_p - S_r\nT_r = 298.15\nT_p = 1510\nP_r = 101.325\nP_p = P_r\n";
++    const std::string ones = "M1=1\nM2=1\nM3=1\nM4=1\nM5=1\n";
++    const std::string masses = "M1=molarmass(C3H8)\nM2=molarmass(O2)\nM3=molarmass(N2)\nM4=molarmass(H2O)\nM5=molarmass(CO2)\n";
++    const auto molar = runModel("$UnitSystem SI Molar Deg kPa K kJ\n" + balance + ones);
++    const auto mass = runModel("$UnitSystem SI Mass Deg kPa K kJ\n" + balance + masses);
++    INFO(molar.message);
++    REQUIRE(molar.solveOk);
++    REQUIRE(mass.solveOk);
++    CHECK_THAT(molar["Sig"], WithinRel(mass["Sig"], 1e-10));
++    CHECK_THAT(molar["Sig"], WithinRel(2882.4, 1e-3));   // kJ/K per kmol of propane (ideal-gas tables: 2882)
++}
++
++TEST_CASE("CS-GAP-UNITSYSTEM-MOLAR: guesses per kmol, and the fluids without one molar mass", "[library-gaps][unitsystem]") {
++    // T from h per kmol: the guess of h is per kmol too
++    const auto run = runModel("$UnitSystem SI Molar Deg kPa K kJ\nP = 500\nh = 5400\nh = enthalpy(Water, T=T, P=P)\n");
++    INFO(run.message);
++    REQUIRE(run.solveOk);
++    const double m = CoolProp::PropsSI("M", "T", 300, "P", 1e5, "Water") * 1000;
++    CHECK_THAT(run["T"], WithinRel(CoolProp::PropsSI("T", "H", 5400e3 / m, "P", 5e5, "Water"), 1e-8));
++    // humid air, NH3H2O and the incompressibles have no molar basis: an error that says so
++    const auto air = runModel("$UnitSystem SI Molar Deg kPa K kJ\nw = humrat(AirH2O, T=300, P=100, R=0.5)\n");
++    CHECK_FALSE(air.solveOk);
++    CHECK(air.message.find("molar basis") != std::string::npos);
++    const auto incomp = runModel("$UnitSystem SI Molar Deg kPa K kJ\nc = cp('INCOMP::MEG', 30, T=300, P=100)\n");
++    CHECK_FALSE(incomp.solveOk);
++    CHECK(incomp.message.find("molar basis") != std::string::npos);
++    // UNITSYSTEM() follows the basis
++    const auto u = runModel("$UnitSystem SI Molar Deg Pa C J\nu_molar = unitsystem('Molar')\nu_mass = unitsystem('Mass')\n");
++    REQUIRE(u.solveOk);
++    CHECK(u["u_molar"] == 1.0);
++    CHECK(u["u_mass"] == 0.0);
++}
++
++TEST_CASE("CS-GAP-UNITSYSTEM-RAD: the trigonometric functions in radians", "[library-gaps][unitsystem]") {
++    const std::string body = "a = sin(x)\nb = arctan(1)\nc = cos(y)\nd = atan2(1, 1)\ne = arcsin(1)\nx = 30\ny = 60\n"
++                             "u_rad = unitsystem('Rad')\n";
++    const auto rad = runModel("$UnitSystem SI Mass Rad Pa C J\n" + body);
++    const auto deg = runModel(body);
++    REQUIRE(rad.solveOk);
++    REQUIRE(deg.solveOk);
++    const double pi = 3.14159265358979323846;
++    CHECK_THAT(rad["a"], WithinRel(std::sin(30.0), 1e-12));
++    CHECK_THAT(rad["b"], WithinRel(pi / 4, 1e-12));
++    CHECK_THAT(rad["c"], WithinRel(std::cos(60.0), 1e-12));
++    CHECK_THAT(rad["d"], WithinRel(pi / 4, 1e-12));
++    CHECK_THAT(rad["e"], WithinRel(pi / 2, 1e-12));
++    CHECK(rad["u_rad"] == 1.0);
++    // the default stays degrees
++    CHECK_THAT(deg["a"], WithinRel(0.5, 1e-12));
++    CHECK_THAT(deg["b"], WithinRel(45.0, 1e-12));
++    CHECK_THAT(deg["d"], WithinRel(45.0, 1e-12));
++    CHECK(deg["u_rad"] == 0.0);
++    // an implicit equation is solved with the derivatives in radians
++    const auto inv = runModel("$UnitSystem SI Mass Rad Pa C J\nsin(z) = 0.5\n", {}, "z = 0.4\n");
++    REQUIRE(inv.solveOk);
++    CHECK_THAT(inv["z"], WithinRel(pi / 6, 1e-9));
++}
++
+ TEST_CASE("CS-GAP-UNITSYSTEM: what stays as before (negative tests)", "[library-gaps][unitsystem]") {
+     // no directive: the default units, no warning
+     CHECK(unitSystemWarningOf("x = 1\n") == "");
+-- 
+2.43.0
+
+
+From 2f5b7fa04651c124a580b5e847cd6bd481bcccf6 Mon Sep 17 00:00:00 2001
+From: Kiowa Wells <kiowa@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:25:49 -0500
+Subject: [PATCH 4/5] Draw diagrams in the units of the model
+
+The diagrams read a solved model in CoolSolve's default units (C, Pa, J/kg),
+so `coolsolve --diagram` refused a model in other units. They now follow the
+model's $UnitSystem:
+
+- the cycle states are read in the model's units (SceneRequest::units); on a
+  molar basis h, s, u, v and rho are per kmol and are brought back per kg with
+  the molar mass of the chart fluid (none for humid air or incompressibles)
+- the `model_units` record of GET /api/v1/diagram/options is built from the
+  session's last solve, so the Diagrams tab draws in K, kPa, kJ, ... (the
+  specific properties stay per kg on the axes)
+- the GUI session keeps the units of its last solve (scene, export, report
+  figures); the CLI passes the runner's units to writeDiagramFile
+- the Diagrams tab loads the options again after each solve (they were
+  loaded once at startup, so the axes kept the default units)
+- the "diagrams need the default units" guard of the CLI is removed
+
+Tests: tests/test_diagram.cpp "Diagram units" (one cycle read from solutions
+in C/Pa/J, K/kPa/kJ and Molar/bar/kJ gives the same states). Checked in
+headless Chrome: after a K/kPa/kJ solve the T-s axes read T / K and
+s / kJ/kg/K, and switch back after a C solve.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01WX2YCTRQNLmSiHrJ46DYo7
+---
+ docs/coolplot_integration.md                  |  4 +-
+ docs/gui.md                                   |  5 +-
+ docs/language_reference.md                    |  7 ++-
+ gui/src/components/diagram/DiagramTab.tsx     |  5 +-
+ gui/src/components/diagram/options.ts         | 14 +++--
+ gui/src/components/diagram/useDiagramHover.ts |  7 ++-
+ include/coolsolve/diagram/cycles.h            | 16 +++--
+ include/coolsolve/diagram/engine.h            | 11 ++--
+ main.cpp                                      | 10 +---
+ src/diagram/cycles.cpp                        | 57 +++++++++++-------
+ src/diagram/engine.cpp                        | 34 +++++++++--
+ src/server.cpp                                | 31 ++++++++--
+ tests/test_diagram.cpp                        | 60 +++++++++++++++++++
+ 13 files changed, 199 insertions(+), 62 deletions(-)
+
+diff --git a/docs/coolplot_integration.md b/docs/coolplot_integration.md
+index bcdc0af..7480204 100644
+--- a/docs/coolplot_integration.md
++++ b/docs/coolplot_integration.md
+@@ -269,7 +269,7 @@ server finds (§5, phase 4); without any, the route answers 500 and SVG still wo
+ **`GET /api/v1/diagram/options`** — what the GUI offers: diagram types (name, short title
+ from the axis symbols as the chart writes them, vertical first, `p-h`, `T-s`, `p-ρ`, and
+ `psychrometric`, `Mollier h-x`; axes, families with their default count), the units of the
+-model (`model_units`: `record`, the custom unit record of CoolSolve's units that goes into a
++model (`model_units`: `record`, the custom unit record of the model's units ($UnitSystem) that goes into a
+ spec's `units`, and `units`, its unit table; every chart of the GUI is in these units, D7),
+ region presets (`DEF`, `ACHP`, `ORC`), themes, label modes,
+ the coolplot-core version and CoolPlot commit, the fluid types drawn and, per type,
+@@ -771,7 +771,7 @@ of humid air under the cursor 0.7 to 0.85 ms over HTTP.
+ | D4 | nlohmann/json | Settled: CoolSolve uses 3.12.0, the vendored version of coolplot-core (`5993f9d`). An upstream option to use the caller's `nlohmann_json` target is still worth asking for. |
+ | D5 | A TypeScript test runner | Not now: the interaction layer maps coordinates only; the GUI is tested in headless Chromium as `tests/test_gui_shortcuts.py` does. |
+ | D6 | Grouping of states | Automatic (§4.2), and arrays. The state editor that corrected and named the states (phase 2) was removed on 2026-11-13 at the maintainer's request (the tab was too complex). |
+-| D7 | Units of the Diagrams tab | The unit system of the model, always (2026-11-13, at the maintainer's request; before: a selector, `engineering` by default): today CoolSolve's fixed units (°C, Pa, J/kg), the custom unit record `model_units.record` of the options; a later unit system per model takes its place. A definition saved in other units is drawn in the model's. |
++| D7 | Units of the Diagrams tab | The unit system of the model, always (2026-11-13, at the maintainer's request; before: a selector, `engineering` by default): those of its `$UnitSystem` (°C, Pa, J/kg by default; the specific properties per kg on a molar basis too), the custom unit record `model_units.record` of the options. The cycles read the solution in the same units (per kmol through the molar mass of the chart fluid). A definition saved in other units is drawn in the model's. |
+ | D8 | Default look of the lines (2026-11-13, after the first charts: the isolines of CoolPlot's themes, 0.75 pt and opaque, competed with the saturation curve, 1.5 pt, and the cycles, 2 pt) | The tab's own look (*Theme: as the GUI*, the default) carries CoolPlot `style_overrides` drawing every family of lines at 0.5 pt and 55 % opacity; choosing one of CoolPlot's themes by name removes them, so that theme keeps its own, thicker lines (a separate *Line weight* control was removed on 2026-11-13 to keep the tab simple). Compared on p-h and T-s charts of a solved R134a cycle, light and dark themes, against 0.4 pt at 45 % (the lines of constant quality fade out). A spec field of CoolPlot, so an exported spec draws the same; the report's print theme takes it too. |
+ 
+ Settled in the first revision: compose and layout are in C++ (coolplot-core); the
+diff --git a/docs/gui.md b/docs/gui.md
+index 803f9c5..bff73e1 100644
+--- a/docs/gui.md
++++ b/docs/gui.md
+@@ -222,7 +222,7 @@ computed by `CoolProp::Plot`, through the module `src/diagram/` (design and stat
+ | Method | Endpoint | Description |
+ |--------|----------|-------------|
+ | `GET` | `/api/v1/coolprop/fluids` | List all registered fluids with `name`, `type` (`Real`, `IdealGas`, `HumidAir`, `Incompressible`, `Mixture`, `AmmoniaWater`), `hasDome`, `fractionRange` for the solutions (`[0, 0.6]` for `MEG`), and `modelFluids` from the current session |
+-| `GET` | `/api/v1/diagram/options` | What a chart can be: `diagram_types` (name such as `ph`, `Ts`, `Th`; `title`, the short name the GUI shows: the axis symbols, vertical first, `p-h`, `T-s`, `p-ρ`, …, and `psychrometric`, `Mollier h-x`; axes `x`, `y` and their log flags; `families` with `key`, `label`, `symbol`, `default_num`), `fluid_types` drawn (`Real`, `Mixture`, `Incompressible`, `IdealGas`, `HumidAir`) and `fluid_kinds` (per type: `diagram_types`, `families`, `saturation`, `fractions`, `default_box`, `default_region`), `model_units` (the unit system of the model, in which the GUI draws every chart: `record`, the custom unit record to put in a spec's `units`, CoolSolve's fixed units today, °C, Pa, J/kg; and `units`, its unit table `{key: [label, scale, offset(, difference)]}`), `regions` (`DEF`, `ACHP`, `ORC`, `NONE` with their limits), `themes`, `label_modes`, `marked_points`, `coolplot` (`core_version`, `commit`) |
++| `GET` | `/api/v1/diagram/options` | What a chart can be: `diagram_types` (name such as `ph`, `Ts`, `Th`; `title`, the short name the GUI shows: the axis symbols, vertical first, `p-h`, `T-s`, `p-ρ`, …, and `psychrometric`, `Mollier h-x`; axes `x`, `y` and their log flags; `families` with `key`, `label`, `symbol`, `default_num`), `fluid_types` drawn (`Real`, `Mixture`, `Incompressible`, `IdealGas`, `HumidAir`) and `fluid_kinds` (per type: `diagram_types`, `families`, `saturation`, `fractions`, `default_box`, `default_region`), `model_units` (the unit system of the session's model, that of its last solve, in which the GUI draws every chart: `record`, the custom unit record to put in a spec's `units`: the temperature, pressure and energy of `$UnitSystem` (°C, Pa, J/kg by default), the specific properties per kg on either basis; and `units`, its unit table `{key: [label, scale, offset(, difference)]}`), `regions` (`DEF`, `ACHP`, `ORC`, `NONE` with their limits), `themes`, `label_modes`, `marked_points`, `coolplot` (`core_version`, `commit`) |
+ | `POST` | `/api/v1/diagram/scene` | A chart of the session's model. Body: `fluid` (CoolSolve fluid name), `fractions` and `basis` (the mass fraction of an incompressible solution, `[0.3]`, `"mass"`), `p_Pa` (the total pressure of a humid-air chart, default 101325), `spec` (CoolPlot spec record without `fluid` and `cycles`), `cycles` (cycle definitions naming the model's variables), `figure_size_pt` `[w, h]`, `previous_labels` (optional). Returns `svg` (coolplot-core's document), `axes` (keys, labels, limits in display units, log flags, `x_unit`/`y_unit` with display = SI × `scale` + `offset`, `plot_size_pt`), `labels` (to send back as `previous_labels`), `states` (each cycle state: `cycle`, `number`, `label`, `vars`, `values_SI`), `spec` (as composed, readable by CoolPlot), `diagnostics` (`curves`, `warnings`), `timing_ms` (`curves`, `compose`, `svg`). The CoolProp backend is the model's `coolpropBackend`; the cycles use the last successful solve and are skipped without one. 400 for an unknown fluid, a fluid kind not drawable yet (ideal gases, humid air, incompressibles, `NH3H2O`), an unknown diagram or a spec value coolplot-core refuses; a line that cannot be computed is a diagnostic, not an error |
+ | `POST` | `/api/v1/diagram/export` | The chart as a file: the body of `/diagram/scene` and `"format"` (`"svg"` or `"pdf"`); returns the file with `Content-Disposition: attachment; filename="<model>_<diagram>.<format>"`. The PDF embeds the TrueType fonts the server finds (500 when there is none: install `fonts-dejavu-core`) |
+ | `POST` | `/api/v1/diagram/state` | The state under the cursor: `{fluid, fractions, basis, diagram, x_SI, y_SI}` → `{"state": {T, p, h, s, rho, u, v, Q}}` in SI (Q = −1 in single phase) or `{"state": null}` |
+@@ -593,7 +593,8 @@ when the tab comes back.
+   T-h; humid air: psychrometric and Mollier h-x. The families offered follow the fluid's kind (no lines of
+   constant quality without a saturation curve).
+ - **Units**: none to choose. Every chart is in the unit system of the model (`model_units` of the options:
+-  CoolSolve's fixed units, °C, Pa, J/kg, J/(kg·K), kg/m³, kg/kg for the humidity ratio), and so are the
++  the temperature, pressure and energy of its `$UnitSystem`, by default °C, Pa, J/kg, J/(kg·K), kg/m³, kg/kg
++  for the humidity ratio; per kg on a molar basis too), and so are the
+   range fields, the total pressure of humid air and the hover. A definition saved in other units is drawn in
+   the model's.
+ - **Region**: `DEF` (relative to the saturation range; the default), `ACHP` (heat pumps; the
+diff --git a/docs/language_reference.md b/docs/language_reference.md
+index 54fa610..598247a 100644
+--- a/docs/language_reference.md
++++ b/docs/language_reference.md
+@@ -253,8 +253,9 @@ in J). The model is solved in SI Mass Deg kPa C J (docs/language_reference.md, $
+ - A word that is none of these settings is named in the same warning
+   (`'furlong' is not a unit setting CoolSolve knows`); it is not an error.
+ - A directive in a comment or in a removed `$IF` branch is not read.
+-- The thermodynamic diagrams read the solution in the default units: `coolsolve --diagram` refuses a
+-  model in other units.
++- The thermodynamic diagrams read the solution in the units of the model (on a molar basis, through the
++  molar mass of the chart fluid), and the Diagrams tab draws its charts in them; humid-air charts take no
++  molar values.
+ 
+ **For a whole folder**, the `unitSystem` key of `coolsolve.conf` gives the units of the models
+ that have no directive (and those a directive starts from):
+@@ -976,7 +977,7 @@ first (`CALL psychprops(AirH2O, T=T_1, P=P_1, R=RH_1 : ...)`, with or without qu
+ `R` and `W` cannot both be inputs (CoolProp). The positional form `CALL psychprops(T_1, P_1, R_1 : ...)` (`T`, `P`, `R`
+ in this order) is still accepted. A missing `P`, an unknown name (`X=`, `U=`), a name given twice, a number of inputs
+ other than three, a substance other than AirH2O or an input without its name is a parse error naming the input.
+-Inputs are in CoolSolve's fixed units (°C, Pa, J/kg).
++Inputs are in the units of the model (°C, Pa, J/kg by default; humid air has no molar basis).
+ 
+ **Outputs**, in this order: temperature `T` (°C), specific volume `v` (m³/kg of dry air), enthalpy `h` (J/kg of dry air),
+ entropy `s` (J/kg-K of dry air), internal energy `u` (= h − P·v, J/kg of dry air), humidity ratio `w`, relative humidity
+diff --git a/gui/src/components/diagram/DiagramTab.tsx b/gui/src/components/diagram/DiagramTab.tsx
+index 25bd02d..8cb07a1 100644
+--- a/gui/src/components/diagram/DiagramTab.tsx
++++ b/gui/src/components/diagram/DiagramTab.tsx
+@@ -69,9 +69,10 @@ export default function DiagramTab() {
+   // Edits of the definitions go to the session
+   useEffect(() => watchDiagramEdits(), []);
+ 
++  // Reload the options after each solve (the model's units may change)
+   useEffect(() => {
+     let cancelled = false;
+-    loadDiagramOptions()
++    loadDiagramOptions(lastResult ?? null)
+       .then((res) => {
+         if (cancelled) return;
+         setOptions(res);
+@@ -79,7 +80,7 @@ export default function DiagramTab() {
+       })
+       .catch((err: unknown) => { if (!cancelled) setOptionsError(toErrMsg(err)); });
+     return () => { cancelled = true; };
+-  }, [optionsAttempt]);
++  }, [optionsAttempt, lastResult]);
+ 
+   // The fluids, and those of the model (known after a solve)
+   useEffect(() => {
+diff --git a/gui/src/components/diagram/options.ts b/gui/src/components/diagram/options.ts
+index 634a3d8..71eb47b 100644
+--- a/gui/src/components/diagram/options.ts
++++ b/gui/src/components/diagram/options.ts
+@@ -1,6 +1,6 @@
+ /**
+- * options.ts — what the server draws (`GET /api/v1/diagram/options`), loaded once and shared by the
+- * Diagrams tab and every DiagramView, and the display units of the charts: the model's (for the hover and
++ * options.ts — what the server draws (`GET /api/v1/diagram/options`), reloaded after each solve and shared by
++ * the Diagrams tab and every DiagramView, and the display units of the charts: the model's (for the hover and
+  * the range fields).
+  */
+ 
+@@ -8,9 +8,15 @@ import { api } from '../../api/client';
+ import type { DiagramAxisUnit, DiagramOptionsResponse } from '../../api/types';
+ 
+ let cached: Promise<DiagramOptionsResponse> | null = null;
++let cachedFor: unknown = undefined;
+ 
+-/** The diagram options; a failed load is tried again at the next call. */
+-export function loadDiagramOptions(): Promise<DiagramOptionsResponse> {
++/**
++ * The diagram options; a failed load is tried again at the next call. A new `solve` result reloads them
++ * (the model's units may have changed); callers passing the same result share one load.
++ */
++export function loadDiagramOptions(solve: unknown = null): Promise<DiagramOptionsResponse> {
++  if (cached && solve !== cachedFor) cached = null;
++  cachedFor = solve;
+   if (!cached) {
+     cached = api.getDiagramOptions().catch((err: unknown) => {
+       cached = null;
+diff --git a/gui/src/components/diagram/useDiagramHover.ts b/gui/src/components/diagram/useDiagramHover.ts
+index 6c7b2fd..261c59a 100644
+--- a/gui/src/components/diagram/useDiagramHover.ts
++++ b/gui/src/components/diagram/useDiagramHover.ts
+@@ -15,6 +15,7 @@ import type { MouseEvent as ReactMouseEvent, RefObject } from 'react';
+ import { api } from '../../api/client';
+ import type { DiagramOptionsResponse, DiagramPointState, DiagramSceneInput, DiagramSceneResponse } from '../../api/types';
+ import { formatValue, loadDiagramOptions, modelUnitTable, symbolOf, toDisplay, type UnitTable } from './options';
++import { useModelStore } from '../../stores/modelStore';
+ import { clientToSvg, displayToSI, inPlot, readPlotFrame, svgToDisplay, type PlotFrame } from './svgCoords';
+ 
+ /** Wait this long after the pointer stops before asking for the state under it */
+@@ -73,11 +74,13 @@ export function useDiagramHover(drawn: DrawnScene | null, canvasRef: RefObject<H
+   const seqRef = useRef(0);
+   const draggingRef = useRef(false);
+ 
++  // hover units follow the last solve
++  const lastResult = useModelStore((s) => s.lastResult);
+   useEffect(() => {
+     let cancelled = false;
+-    loadDiagramOptions().then((o) => { if (!cancelled) setOptions(o); }).catch(() => {});
++    loadDiagramOptions(lastResult ?? null).then((o) => { if (!cancelled) setOptions(o); }).catch(() => {});
+     return () => { cancelled = true; };
+-  }, []);
++  }, [lastResult]);
+ 
+   const units = useMemo(() => (options ? modelUnitTable(options) : {}), [options]);
+ 
+diff --git a/include/coolsolve/diagram/cycles.h b/include/coolsolve/diagram/cycles.h
+index cea54d9..775d3a4 100644
+--- a/include/coolsolve/diagram/cycles.h
++++ b/include/coolsolve/diagram/cycles.h
+@@ -11,6 +11,7 @@
+ 
+ #include "coolsolve/diagram/fluid.h"
+ #include "coolsolve/ir.h"  // CaseInsensitiveLess
++#include "coolsolve/units.h"
+ 
+ #include <coolplot/core.h>
+ 
+@@ -59,13 +60,14 @@ std::vector<std::vector<State>> cyclePaths(PropertyProvider& fluid, const std::m
+ /// The values of a state as a JSON record, without the values that are not finite.
+ json stateRecord(const State& state);
+ 
+-/// A value of the model (CoolSolve's units, units.h) of quantity `key` in SI units. @throws DiagramError
+-double solvedToSI(const std::string& key, double value);
++/// A value of the model, in its `units`, of quantity `key`, in SI. On a molar basis `molarMass` [kg/kmol] is that
++/// of the chart fluid. @throws DiagramError
++double solvedToSI(const std::string& key, double value, const UnitSystem& units = UnitSystem{}, double molarMass = 0.0);
+ 
+-/// CoolSolve's fixed units as a custom unit record of coolplot-core: {"name": "coolsolve", "units": {key: [label,
++/// The units of a model as a custom unit record of coolplot-core: {"name": "coolsolve", "units": {key: [label,
+ /// scale, offset(, difference)]}} for every quantity of a fluid chart and of a chart of humid air (W in kg/kg, RH as a
+-/// fraction, Twb and Tdp in °C; Thx is shown as T).
+-json coolsolveUnitSystem();
++/// fraction, Twb and Tdp in the temperature unit; Thx is shown as T), in `units`; per kg on either basis.
++json coolsolveUnitSystem(const UnitSystem& units = UnitSystem{});
+ 
+ /**
+  * @brief A cycle of a diagram definition resolved against the solved model: the CoolPlot cycle record of the spec
+@@ -96,8 +98,10 @@ struct ResolvedCycle {
+  * @throws DiagramError for definitions that are not a list of objects, two cycles of the same name, an unknown
+  *         path kind or a bad `steps`
+  */
++/// `units` and `molarMass`: as for solvedToSI.
+ std::vector<ResolvedCycle> resolveCycles(const json& definitions, const SolutionValues* solution, PropertyProvider& fluid,
+-                                         const coolplot::DiagramType& diagram, std::vector<std::string>& warnings);
++                                         const coolplot::DiagramType& diagram, std::vector<std::string>& warnings,
++                                         const UnitSystem& units = UnitSystem{}, double molarMass = 0.0);
+ 
+ }  // namespace diagram
+ }  // namespace coolsolve
+diff --git a/include/coolsolve/diagram/engine.h b/include/coolsolve/diagram/engine.h
+index e01bdd5..16bc972 100644
+--- a/include/coolsolve/diagram/engine.h
++++ b/include/coolsolve/diagram/engine.h
+@@ -156,6 +156,7 @@ struct SceneRequest {
+     std::optional<std::pair<double, double>> figureSizePt;  ///< the whole figure; default: settings.page
+     json previousLabels;                     ///< null, or the "labels" of the previous response
+     const SolutionValues* solution = nullptr;  ///< the session's last solve, null without one
++    UnitSystem units;                        ///< the units of the model of `solution` ($UnitSystem; the default ones)
+ };
+ 
+ /**
+@@ -227,7 +228,8 @@ SceneRequest definitionRequest(const json& definition);
+  *         file cannot be written or no font is found for a PDF
+  */
+ std::vector<std::string> writeDiagramFile(const json& document, const std::string& name, const SolutionValues& solution,
+-                                          const std::string& backend, const std::string& path);
++                                          const std::string& backend, const std::string& path,
++                                          const UnitSystem& units = UnitSystem{});
+ 
+ /// The most diagrams the LaTeX report includes (the loop of latex_report.cpp).
+ constexpr size_t REPORT_DIAGRAMS = 20;
+@@ -247,7 +249,8 @@ std::string reportDiagramFile(size_t index);
+  * @return (file name, PDF) pairs
+  */
+ std::vector<std::pair<std::string, std::string>> reportDiagrams(const json& document, const SolutionValues* solution,
+-                                                                const std::string& backend, std::vector<std::string>& warnings);
++                                                                const std::string& backend, std::vector<std::string>& warnings,
++                                                                const UnitSystem& units = UnitSystem{});
+ 
+ /**
+  * @brief The full state at a point of a chart (POST /api/v1/diagram/state, the hover of the Diagrams tab).
+@@ -270,7 +273,7 @@ json stateAt(const ChartFluid& fluid, const std::string& diagram, double x_SI, d
+  *        of the model (`model_units`), region presets, themes, label modes and the versions.
+  *
+  * `model_units` is the unit system of the model, in which the GUI draws every chart: {"record": the custom unit record
+- * to put in a spec's "units" (coolsolveUnitSystem(): CoolSolve's fixed units today), "units": its unit table {key:
++ * to put in a spec's "units" (coolsolveUnitSystem(units): the units of the session's model), "units": its unit table {key:
+  * [label, scale, offset(, difference)]} for every quantity of the charts}.
+  *
+  * `fluid_kinds` maps "Real", "Mixture", "Incompressible", "IdealGas" and "HumidAir" to {"diagram_types": names
+@@ -281,7 +284,7 @@ json stateAt(const ChartFluid& fluid, const std::string& diagram, double x_SI, d
+  * "chart_kind": "fluid" or "humid_air"}; humid air adds "total_pressure" (the default, Pa), "total_pressure_range" and
+  * "temperature_range" (those of HAPropsSI, Pa and K).
+  */
+-json options();
++json options(const UnitSystem& units = UnitSystem{});
+ 
+ /// An empty diagram definitions document (§3.4).
+ json emptyDefinitions();
+diff --git a/main.cpp b/main.cpp
+index 467cf51..6464a01 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -520,17 +520,11 @@ int main(int argc, char* argv[]) {
+             std::cerr << "Error: the diagram is not drawn: the model did not solve\n";
+             return 1;
+         }
+-        // The diagrams read the solution in CoolSolve's default units (diagram/cycles.cpp)
+-        const coolsolve::UnitSystem& modelUnits = runner.getSolverOptions().coolpropConfig.units;
+-        if (coolsolve::describeUnitSystem(modelUnits) != coolsolve::describeUnitSystem(coolsolve::UnitSystem{})) {
+-            std::cerr << "Error: the diagram is not drawn: diagrams need the default units (SI Mass Deg Pa C J), "
+-                         "and this model is in " << coolsolve::describeUnitSystem(modelUnits) << "\n";
+-            return 1;
+-        }
+         try {
+             const coolsolve::diagram::SolutionValues solution(solveResult.variables.begin(), solveResult.variables.end());
+             for (const std::string& warning : coolsolve::diagram::writeDiagramFile(
+-                     diagramDocument, diagramName, solution, options.coolpropConfig.backend, outputFile))
++                     diagramDocument, diagramName, solution, options.coolpropConfig.backend, outputFile,
++                     runner.getSolverOptions().coolpropConfig.units))
+                 std::cerr << "\033[33mwarning\033[0m: " << warning << "\n";
+         } catch (const std::exception& e) {
+             std::cerr << "Error: the diagram is not drawn: " << e.what() << "\n";
+diff --git a/src/diagram/cycles.cpp b/src/diagram/cycles.cpp
+index 2f81834..ee28de9 100644
+--- a/src/diagram/cycles.cpp
++++ b/src/diagram/cycles.cpp
+@@ -20,35 +20,43 @@ namespace diagram {
+ namespace {
+ 
+ // ---------------------------------------------------------------------------
+-// CoolSolve's units (units.h: fixed, °C, Pa, J/kg, J/kg-K, kg/m^3, m^3/kg)
++// The units of the model (units.h: °C, Pa, J/kg, ... by default, or those of its $UnitSystem)
+ // ---------------------------------------------------------------------------
+ 
+ struct CoolSolveUnit {
+     std::string key;         ///< CoolPlot quantity key
+     UnitType type;
+-    std::string unit;        ///< CoolSolve's unit (UnitSystem)
++    std::string unit;        ///< the model's unit (UnitSystem), per kg
+     std::string label;       ///< the same unit spelled as coolplot-core's records write it
+     std::string difference;  ///< unit of a difference when it differs from the label
+ };
+ 
+-const std::vector<CoolSolveUnit>& coolsolveUnits() {
+-    static const UnitSystem units;  // CoolSolve's units are fixed (units.h); the labels below spell them
+-    static const std::vector<CoolSolveUnit> table = {
+-        {"T", UnitType::Temperature, units.temperature, "deg C", "K"},
+-        {"p", UnitType::Pressure, units.pressure, "Pa", ""},
+-        {"h", UnitType::SpecificEnergy, units.specific_energy, "J/kg", ""},
+-        {"s", UnitType::SpecificEntropy, units.specific_entropy, "J/kg/K", ""},
++/// coolplot-core's spelling of a temperature scale, and of its differences ("" when the same)
++std::pair<std::string, std::string> temperatureLabels(const std::string& unit) {
++    if (unit == "K") return {"K", ""};
++    if (unit == "F") return {"deg F", "R"};
++    if (unit == "R") return {"R", ""};
++    return {"deg C", "K"};
++}
++
++std::vector<CoolSolveUnit> coolsolveUnits(const UnitSystem& units) {
++    const auto [tLabel, tDifference] = temperatureLabels(units.temperature);
++    const std::string e = units.energy;   // J or kJ
++    return {
++        {"T", UnitType::Temperature, units.temperature, tLabel, tDifference},
++        {"p", UnitType::Pressure, units.pressure, units.pressure, ""},
++        {"h", UnitType::SpecificEnergy, units.specific_energy, e + "/kg", ""},
++        {"s", UnitType::SpecificEntropy, units.specific_entropy, e + "/kg/K", ""},
+         {"rho", UnitType::Density, units.density, "kg/m3", ""},
+         {"v", UnitType::SpecificVolume, units.specific_volume, "m3/kg", ""},
+-        {"u", UnitType::SpecificEnergy, units.specific_energy, "J/kg", ""},
++        {"u", UnitType::SpecificEnergy, units.specific_energy, e + "/kg", ""},
+         {"Q", UnitType::Dimensionless, "", "-", ""},
+         // Humid air (AirH2O): the humidity ratio in kg/kg and the relative humidity as a fraction, as EES gives them
+         {"W", UnitType::Dimensionless, "", "kg/kg", ""},
+         {"RH", UnitType::Dimensionless, "", "-", ""},
+-        {"Twb", UnitType::Temperature, units.temperature, "deg C", "K"},
+-        {"Tdp", UnitType::Temperature, units.temperature, "deg C", "K"},
++        {"Twb", UnitType::Temperature, units.temperature, tLabel, tDifference},
++        {"Tdp", UnitType::Temperature, units.temperature, tLabel, tDifference},
+     };
+-    return table;
+ }
+ 
+ /// The full state from the solved values (SI): two independent properties the provider takes (PropertyProvider::
+@@ -229,15 +237,23 @@ json stateRecord(const State& state) {
+     return out;
+ }
+ 
+-double solvedToSI(const std::string& key, double value) {
+-    for (const CoolSolveUnit& u : coolsolveUnits())
+-        if (u.key == key) return UnitConverter::toSI(value, u.type, u.unit);
++double solvedToSI(const std::string& key, double value, const UnitSystem& units, double molarMass) {
++    for (const CoolSolveUnit& u : coolsolveUnits(units)) {
++        if (u.key != key) continue;
++        // molar basis: back per kg
++        if (units.molar() && (key == "h" || key == "s" || key == "u" || key == "v" || key == "rho")) {
++            if (!(molarMass > 0.0))
++                throw DiagramError("The model is on a molar basis and the chart fluid has no molar mass.");
++            value = key == "rho" ? value * molarMass : value / molarMass;
++        }
++        return UnitConverter::toSI(value, u.type, u.unit);
++    }
+     throw DiagramError("'" + key + "' is not a quantity of a fluid state.");
+ }
+ 
+-json coolsolveUnitSystem() {
++json coolsolveUnitSystem(const UnitSystem& unitSystem) {
+     json units = json::object();
+-    for (const CoolSolveUnit& u : coolsolveUnits()) {
++    for (const CoolSolveUnit& u : coolsolveUnits(unitSystem)) {
+         // display = SI * scale + offset, from CoolSolve's own conversions
+         const double offset = u.type == UnitType::Dimensionless ? 0.0 : UnitConverter::fromSI(0.0, u.type, u.unit);
+         const double scale = UnitConverter::scaleFromSI(u.type, u.unit);
+@@ -253,7 +269,8 @@ json coolsolveUnitSystem() {
+ // ---------------------------------------------------------------------------
+ 
+ std::vector<ResolvedCycle> resolveCycles(const json& definitions, const SolutionValues* solution, PropertyProvider& fluid,
+-                                         const coolplot::DiagramType& diagram, std::vector<std::string>& warnings) {
++                                         const coolplot::DiagramType& diagram, std::vector<std::string>& warnings,
++                                         const UnitSystem& units, double molarMass) {
+     std::vector<ResolvedCycle> resolved;
+     if (definitions.is_null()) return resolved;
+     if (!definitions.is_array()) throw DiagramError("The cycles of a diagram are a list of cycle definitions.");
+@@ -370,7 +387,7 @@ std::vector<ResolvedCycle> resolveCycles(const json& definitions, const Solution
+                         stateProblem = "the variable '" + var + "' has no value in the last solve.";
+                         break;
+                     }
+-                    given[key] = solvedToSI(key, found->second);
++                    given[key] = solvedToSI(key, found->second, units, molarMass);
+                 }
+                 if (stateProblem.empty() && given.size() < 2)
+                     stateProblem = "state " + std::to_string(number) + " needs two properties, it has " + std::to_string(given.size()) + ".";
+diff --git a/src/diagram/engine.cpp b/src/diagram/engine.cpp
+index 784a68b..81f7758 100644
+--- a/src/diagram/engine.cpp
++++ b/src/diagram/engine.cpp
+@@ -11,6 +11,9 @@
+ #include "coolsolve/diagram/humid_air.h"
+ #include "coolsolve/diagram/ideal_gas.h"
+ #include "coolsolve/diagram/references.h"
++#include "coolsolve/fluids.h"
++#include "coolsolve/ideal_gas.h"
++#include "AbstractState.h"
+ 
+ #include "CoolProp/Configuration.h"
+ #include "CoolProp/CoolProp.h"
+@@ -641,6 +644,22 @@ struct ComposedChart {
+  * for the plot area of an empty scene, then again if drawing it changes the area by more than 2 % (Chart.draw); only
+  * the labels change, nothing is recalculated.
+  */
++/// The molar mass [kg/kmol] of a chart's fluid; 0 if it has none (humid air, incompressibles).
++double chartMolarMass(const ChartFluid& fluid) {
++    if (fluid.isHumidAir() || fluid.backend.find("INCOMP") != std::string::npos) return 0.0;
++    try {
++        if (fluid.isIdealGas()) {
++            const auto registered = FluidRegistry::getFluid(fluid.idealGas);
++            return registered ? idealGasMolarMass(registered->getCoolPropName()) * 1000.0 : 0.0;
++        }
++        std::unique_ptr<CoolProp::AbstractState> state(CoolProp::AbstractState::factory("HEOS", fluid.components));
++        if (fluid.fractions.size() > 1) state->set_mole_fractions(fluid.fractions);
++        return state->molar_mass() * 1000.0;
++    } catch (const std::exception&) {
++        return 0.0;
++    }
++}
++
+ ComposedChart composeChart(const SceneRequest& request, bool pdf) {
+     const auto start = std::chrono::steady_clock::now();
+     ComposedChart out;
+@@ -678,8 +697,10 @@ ComposedChart composeChart(const SceneRequest& request, bool pdf) {
+         out.specRecord["limits"] = {{"T_min", domain.tp_box[0]}, {"T_max", domain.tp_box[1]}, {"p_min", domain.tp_box[2]},
+                                     {"p_max", domain.tp_box[3]}};
+     const std::vector<PlannedCurve> curves = engine.curves(chart, domain, plan(chart.spec, domain), out.curveDiagnostics, out.warnings);
++    // to read per-kmol values (molar basis)
++    const double molarMass = request.units.molar() ? chartMolarMass(fluid) : 0.0;
+     out.cycles = engine.withFluid(fluid, [&](PropertyProvider& model) {
+-        return resolveCycles(request.cycles, request.solution, model, chart.spec.diagram, out.warnings);
++        return resolveCycles(request.cycles, request.solution, model, chart.spec.diagram, out.warnings, request.units, molarMass);
+     });
+     out.specRecord["cycles"] = json::array();
+     for (const ResolvedCycle& cycle : out.cycles) out.specRecord["cycles"].push_back(cycle.spec);
+@@ -821,11 +842,12 @@ SceneRequest definitionRequest(const json& definition) {
+ }
+ 
+ std::vector<std::string> writeDiagramFile(const json& document, const std::string& name, const SolutionValues& solution,
+-                                          const std::string& backend, const std::string& path) {
++                                          const std::string& backend, const std::string& path, const UnitSystem& units) {
+     const std::string format = chartFormat(path);
+     SceneRequest request = definitionRequest(findDefinition(document, name));
+     request.backend = backend.empty() ? "HEOS" : backend;
+     request.solution = &solution;
++    request.units = units;
+     std::vector<std::string> warnings;
+     const std::string file = chartFile(request, format, &warnings);
+     std::ofstream out(path, std::ios::binary);
+@@ -839,7 +861,8 @@ std::string reportDiagramFile(size_t index) {
+ }
+ 
+ std::vector<std::pair<std::string, std::string>> reportDiagrams(const json& document, const SolutionValues* solution,
+-                                                                const std::string& backend, std::vector<std::string>& warnings) {
++                                                                const std::string& backend, std::vector<std::string>& warnings,
++                                                                const UnitSystem& units) {
+     std::vector<std::pair<std::string, std::string>> files;
+     if (!document.is_object() || !document.contains("diagrams") || !document.at("diagrams").is_array()) return files;
+     const json& diagrams = document.at("diagrams");
+@@ -848,6 +871,7 @@ std::vector<std::pair<std::string, std::string>> reportDiagrams(const json& docu
+         try {
+             SceneRequest request = definitionRequest(diagrams[i]);
+             request.backend = backend.empty() ? "HEOS" : backend;
++            request.units = units;
+             request.solution = solution;
+             if (!request.spec.is_object()) request.spec = json::object();
+             if (!request.spec["settings"].is_object()) request.spec["settings"] = json::object();
+@@ -963,7 +987,7 @@ json fluidKinds() {
+ 
+ }  // namespace
+ 
+-json options() {
++json options(const UnitSystem& units) {
+     json types = json::array();
+     std::vector<std::string> offered = fluidDiagramTypes();
+     offered.insert(offered.end(), humidAirDiagramTypes().begin(), humidAirDiagramTypes().end());
+@@ -987,7 +1011,7 @@ json options() {
+                          {"y_log", type.y_log()},
+                          {"families", families}});
+     }
+-    const json modelUnits = coolsolveUnitSystem();
++    const json modelUnits = coolsolveUnitSystem(units);
+     json regions = json::array();
+     for (const std::string& name : tpLimitsPresetNames()) regions.push_back({{"name", name}, {"limits", tpLimitsPreset(name).toJson()}});
+     return {{"diagram_types", types},
+diff --git a/src/server.cpp b/src/server.cpp
+index 57a7d14..37fbcd3 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -153,6 +153,7 @@ struct SessionSnapshot {
+     bool hasResult = false;
+     SolveResult lastResult;
+     CoolSolveRunner::PipelineTiming lastTiming;
++    UnitSystem lastUnits;
+     std::vector<InferredVariable> inferredVariables;
+     std::map<std::string, std::string> lookupTableCSVs;  // name → CSV content
+     std::map<std::string, std::string> projectFiles;
+@@ -199,6 +200,7 @@ struct Session {
+     std::mutex resultMutex;
+     SolveResult lastResult;
+     CoolSolveRunner::PipelineTiming lastTiming;
++    UnitSystem lastUnits;   // units of lastResult's model
+     DiagnosticCollector lastDiagnostics;
+     bool hasResult = false;
+     
+@@ -263,6 +265,7 @@ struct Session {
+             if (hasResult) {
+                 snap->lastResult = lastResult;
+                 snap->lastTiming = lastTiming;
++                snap->lastUnits = lastUnits;
+             }
+         }
+         previousState = std::move(snap);
+@@ -296,9 +299,11 @@ struct Session {
+             if (previousState->hasResult) {
+                 lastResult = previousState->lastResult;
+                 lastTiming = previousState->lastTiming;
++                lastUnits = previousState->lastUnits;
+             } else {
+                 lastResult = SolveResult{};
+                 lastTiming = CoolSolveRunner::PipelineTiming{};
++                lastUnits = UnitSystem{};
+             }
+         }
+         previousState.reset();
+@@ -1680,6 +1685,7 @@ int startServer(const ServerOptions& options) {
+                             std::lock_guard<std::mutex> lock(session.resultMutex);
+                             session.lastResult = runner.getSolveResult();
+                             session.lastTiming = runner.getTiming();
++                            session.lastUnits = runner.getSolverOptions().coolpropConfig.units;
+                             session.lastDiagnostics = runner.getDiagnostics();
+                             session.hasResult = true;
+                         }
+@@ -1713,6 +1719,7 @@ int startServer(const ServerOptions& options) {
+                         std::lock_guard<std::mutex> lock(session.resultMutex);
+                         session.lastResult = runner.getSolveResult();
+                         session.lastTiming = runner.getTiming();
++                        session.lastUnits = runner.getSolverOptions().coolpropConfig.units;
+                         session.lastDiagnostics = runner.getDiagnostics();
+                         session.hasResult = true;
+                     }
+@@ -2827,7 +2834,7 @@ int startServer(const ServerOptions& options) {
+     };
+ 
+     // A chart request of the body of /diagram/scene or /diagram/export; `solution` must outlive it
+-    auto diagramRequest = [](const json& body, const Session& session, const std::optional<diagram::SolutionValues>& solution) {
++    auto diagramRequest = [](const json& body, Session& session, const std::optional<diagram::SolutionValues>& solution) {
+         if (!body.is_object() || !body.contains("fluid") || !body.at("fluid").is_string())
+             throw diagram::DiagramError("A chart request needs the name of its fluid (\"fluid\").");
+         diagram::SceneRequest request;
+@@ -2845,6 +2852,10 @@ int startServer(const ServerOptions& options) {
+             request.figureSizePt = std::make_pair(size.at(0).get<double>(), size.at(1).get<double>());
+         }
+         if (solution) request.solution = &*solution;
++        {
++            std::lock_guard<std::mutex> lock(session.resultMutex);
++            request.units = session.lastUnits;
++        }
+         return request;
+     };
+ 
+@@ -2891,9 +2902,16 @@ int startServer(const ServerOptions& options) {
+         }
+     });
+ 
+-    svr.Get("/api/v1/diagram/options", [&](const httplib::Request&, httplib::Response& res) {
++    svr.Get("/api/v1/diagram/options", [&](const httplib::Request& req, httplib::Response& res) {
+         try {
+-            res.set_content(diagram::options().dump(), "application/json");
++            // charts use the units of the session's last solve
++            UnitSystem units;
++            {
++                auto sessionPtr = getSession(req, res);
++                std::lock_guard<std::mutex> lock(sessionPtr->resultMutex);
++                units = sessionPtr->lastUnits;
++            }
++            res.set_content(diagram::options(units).dump(), "application/json");
+         } catch (const std::exception& e) {
+             diagramError(res, 500, std::string("Server error: ") + e.what());
+         }
+@@ -3681,8 +3699,13 @@ int startServer(const ServerOptions& options) {
+                 const std::optional<diagram::SolutionValues> solution = lastSolution(session);
+                 std::vector<std::string> warnings;
+                 try {
++                    UnitSystem units;
++                    {
++                        std::lock_guard<std::mutex> lock(session.resultMutex);
++                        units = session.lastUnits;
++                    }
+                     const auto figures = diagram::reportDiagrams(json::parse(definitions), solution ? &*solution : nullptr,
+-                                                                 sessionCoolPropBackend(session), warnings);
++                                                                 sessionCoolPropBackend(session), warnings, units);
+                     for (const auto& [name, pdf] : figures) writeStringToFile((buildDir / name).string(), pdf);
+                 } catch (const std::exception& e) {
+                     warnings.push_back(e.what());
+diff --git a/tests/test_diagram.cpp b/tests/test_diagram.cpp
+index 3b057e0..50ed04a 100644
+--- a/tests/test_diagram.cpp
++++ b/tests/test_diagram.cpp
+@@ -2048,3 +2048,63 @@ TEST_CASE("Diagram of a GERG-2008 natural gas: the chart takes the mixture's own
+         CHECK(std::string(e.what()).size() > 10);
+     }
+ }
++
++// ---------------------------------------------------------------------------
++// The units of the model ($UnitSystem): a cycle is read in the units of the model it was solved in
++// ---------------------------------------------------------------------------
++
++namespace {
++
++/// The states of the response of a chart of water with one cycle of two states (p, h) of the values `solution`,
++/// read in `units`.
++json waterCycleStates(const SolutionValues& solution, const UnitSystem& units) {
++    SceneRequest request;
++    request.fluid = "Water";
++    request.spec = defaultSpec("Ts");
++    request.figureSizePt = std::make_pair(600.0, 420.0);
++    json states = json::array();
++    for (int i = 1; i <= 2; ++i)
++        states.push_back({{"number", i}, {"vars", {{"p", "P_" + std::to_string(i)}, {"h", "h_" + std::to_string(i)}}}});
++    request.cycles = {{{"name", "Cycle"}, {"states", states}}};
++    request.solution = &solution;
++    request.units = units;
++    const json response = scene(request);
++    CHECK(response.at("diagnostics").at("warnings").empty());
++    return response.at("states");
++}
++
++}  // namespace
++
++TEST_CASE("Diagram units: the solution is read in the units of its model", "[diagram][unitsystem]") {
++    const double p1 = 1e5, p2 = 2e6;   // Pa
++    const double h1 = CoolProp::PropsSI("H", "T", 400.0, "P", p1, "Water");   // J/kg
++    const double h2 = CoolProp::PropsSI("H", "T", 600.0, "P", p2, "Water");
++    const double m = CoolProp::PropsSI("M", "T", 300.0, "P", 1e5, "Water") * 1000;   // kg/kmol
++
++    const json base = waterCycleStates({{"P_1", p1}, {"h_1", h1}, {"P_2", p2}, {"h_2", h2}}, UnitSystem{});
++    REQUIRE(base.size() == 2);
++
++    UnitSystem kPaKJ;
++    applyUnitSettings("kPa K kJ", kPaKJ);
++    const json scaled = waterCycleStates({{"P_1", p1 / 1e3}, {"h_1", h1 / 1e3}, {"P_2", p2 / 1e3}, {"h_2", h2 / 1e3}}, kPaKJ);
++
++    UnitSystem molar;
++    applyUnitSettings("Molar bar K kJ", molar);
++    const json perKmol = waterCycleStates({{"P_1", p1 / 1e5}, {"h_1", h1 / 1e3 * m}, {"P_2", p2 / 1e5}, {"h_2", h2 / 1e3 * m}}, molar);
++
++    for (const json* other : {&scaled, &perKmol}) {
++        REQUIRE(other->size() == base.size());
++        for (size_t i = 0; i < base.size(); ++i)
++            for (const char* key : {"T", "p", "h", "s"})
++                CHECK_THAT(other->at(i).at("values_SI").at(key).get<double>(),
++                           WithinRel(base.at(i).at("values_SI").at(key).get<double>(), 1e-9));
++    }
++    CHECK_THAT(base.at(0).at("values_SI").at("T").get<double>(), WithinRel(400.0, 1e-6));   // SI (K) in the response
++
++    // the units of the options follow the model: T in K, p in kPa, h in kJ/kg
++    const json units = options(kPaKJ).at("model_units").at("record").at("units");
++    CHECK(units.at("T").at(0) == "K");
++    CHECK(units.at("p").at(0) == "kPa");
++    CHECK(units.at("h").at(0) == "kJ/kg");
++    CHECK(options().at("model_units").at("record").at("units").at("T").at(0) == "deg C");   // the default ones
++}
+-- 
+2.43.0
+
+
+From 842c74f6dccf8ce16e30be4f3c5d403492675d0b Mon Sep 17 00:00:00 2001
+From: Kiowa Wells <kiowa@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 19:33:12 -0500
+Subject: [PATCH 5/5] Infer the units of intenergy, cv, T_sat and P_sat results
+
+The unit inference (variable_inference.cpp) knew `internalenergy` but not
+`intenergy`, the EES name of the internal energy and the one the evaluator
+uses, nor `cv`, `specificheat`, `T_sat` and `P_sat`. A model built on
+intenergy() showed no unit at all: neither its results nor its temperature
+and pressure inputs. These names now map like the others.
+
+Tests: tests/test_library_gaps.cpp "CS-GAP-UNIT-INFER-NAMES".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01WX2YCTRQNLmSiHrJ46DYo7
+---
+ src/variable_inference.cpp  |  9 +++++++--
+ tests/test_library_gaps.cpp | 24 ++++++++++++++++++++++++
+ 2 files changed, 31 insertions(+), 2 deletions(-)
+
+diff --git a/src/variable_inference.cpp b/src/variable_inference.cpp
+index 929a2e1..2847459 100644
+--- a/src/variable_inference.cpp
++++ b/src/variable_inference.cpp
+@@ -67,13 +67,18 @@ namespace {
+         if (n == "pressure" || n == "p") return PropMapping{"P", UnitType::Pressure};
+         if (n == "enthalpy" || n == "h") return PropMapping{"H", UnitType::SpecificEnergy};
+         if (n == "entropy" || n == "s") return PropMapping{"S", UnitType::SpecificEntropy};
+-        if (n == "internalenergy" || n == "u") return PropMapping{"U", UnitType::SpecificEnergy};
++        // intenergy is the EES name; internalenergy an alias
++        if (n == "intenergy" || n == "internalenergy" || n == "u") return PropMapping{"U", UnitType::SpecificEnergy};
+         if (n == "volume" || n == "v") return PropMapping{kVolumeCode, UnitType::SpecificVolume};
+         if (n == "density" || n == "rho") return PropMapping{"D", UnitType::Density};
+         if (n == "quality" || n == "x" || n == "q") return PropMapping{"Q", UnitType::Dimensionless};
+         if (n == "viscosity" || n == "mu") return PropMapping{"V", UnitType::Viscosity};
+         if (n == "conductivity" || n == "k") return PropMapping{"L", UnitType::Conductivity};
+-        if (n == "specheat" || n == "cp") return PropMapping{"C", UnitType::SpecificHeat};
++        if (n == "specheat" || n == "specificheat" || n == "cp" || n == "c_p") return PropMapping{"C", UnitType::SpecificHeat};
++        if (n == "cv" || n == "c_v") return PropMapping{"O", UnitType::SpecificHeat};
++        // saturation functions: their result is a temperature or a pressure
++        if (n == "t_sat" || n == "tsat") return PropMapping{"T", UnitType::Temperature};
++        if (n == "p_sat" || n == "psat") return PropMapping{"P", UnitType::Pressure};
+         
+         return std::nullopt;
+     }
+diff --git a/tests/test_library_gaps.cpp b/tests/test_library_gaps.cpp
+index ff90e85..1309054 100644
+--- a/tests/test_library_gaps.cpp
++++ b/tests/test_library_gaps.cpp
+@@ -20646,6 +20646,30 @@ TEST_CASE("CS-GAP-UNITSYSTEM-RAD: the trigonometric functions in radians", "[lib
+     CHECK_THAT(inv["z"], WithinRel(pi / 6, 1e-9));
+ }
+ 
++TEST_CASE("CS-GAP-UNIT-INFER-NAMES: the results of intenergy, cv, T_sat and P_sat get their units",
++          "[library-gaps][unitsystem]") {
++    // intenergy is the EES name of the internal energy: its inputs and result had no unit
++    const auto run = runModel(R"($UnitSystem SI Molar Deg kPa K kJ
++T1 = 298.15
++u = intenergy(O2, T=T1)
++cv1 = cv(N2, T=T1, P=100)
++c1 = specheat(N2, T=T1, P=100)
++Ts = T_sat(Water, P=100)
++Ps = P_sat(Water, T=373.15)
++)");
++    INFO(run.message);
++    REQUIRE(run.solveOk);
++    CHECK(run.units.at("T1") == "K");
++    CHECK(run.units.at("u") == "kJ/kmol");
++    CHECK(run.units.at("cv1") == "kJ/kmol-K");
++    CHECK(run.units.at("c1") == "kJ/kmol-K");
++    CHECK(run.units.at("Ts") == "K");
++    CHECK(run.units.at("Ps") == "kPa");
++    const auto mass = runModel("u = intenergy(Water, T=100, P=1E5)\n");
++    REQUIRE(mass.solveOk);
++    CHECK(mass.units.at("u") == "J/kg");
++}
++
+ TEST_CASE("CS-GAP-UNITSYSTEM: what stays as before (negative tests)", "[library-gaps][unitsystem]") {
+     // no directive: the default units, no warning
+     CHECK(unitSystemWarningOf("x = 1\n") == "");
+-- 
+2.43.0
+

@@ -20,35 +20,43 @@ namespace diagram {
 namespace {
 
 // ---------------------------------------------------------------------------
-// CoolSolve's units (units.h: fixed, °C, Pa, J/kg, J/kg-K, kg/m^3, m^3/kg)
+// The units of the model (units.h: °C, Pa, J/kg, ... by default, or those of its $UnitSystem)
 // ---------------------------------------------------------------------------
 
 struct CoolSolveUnit {
     std::string key;         ///< CoolPlot quantity key
     UnitType type;
-    std::string unit;        ///< CoolSolve's unit (UnitSystem)
+    std::string unit;        ///< the model's unit (UnitSystem), per kg
     std::string label;       ///< the same unit spelled as coolplot-core's records write it
     std::string difference;  ///< unit of a difference when it differs from the label
 };
 
-const std::vector<CoolSolveUnit>& coolsolveUnits() {
-    static const UnitSystem units;  // CoolSolve's units are fixed (units.h); the labels below spell them
-    static const std::vector<CoolSolveUnit> table = {
-        {"T", UnitType::Temperature, units.temperature, "deg C", "K"},
-        {"p", UnitType::Pressure, units.pressure, "Pa", ""},
-        {"h", UnitType::SpecificEnergy, units.specific_energy, "J/kg", ""},
-        {"s", UnitType::SpecificEntropy, units.specific_entropy, "J/kg/K", ""},
+/// coolplot-core's spelling of a temperature scale, and of its differences ("" when the same)
+std::pair<std::string, std::string> temperatureLabels(const std::string& unit) {
+    if (unit == "K") return {"K", ""};
+    if (unit == "F") return {"deg F", "R"};
+    if (unit == "R") return {"R", ""};
+    return {"deg C", "K"};
+}
+
+std::vector<CoolSolveUnit> coolsolveUnits(const UnitSystem& units) {
+    const auto [tLabel, tDifference] = temperatureLabels(units.temperature);
+    const std::string e = units.energy;   // J or kJ
+    return {
+        {"T", UnitType::Temperature, units.temperature, tLabel, tDifference},
+        {"p", UnitType::Pressure, units.pressure, units.pressure, ""},
+        {"h", UnitType::SpecificEnergy, units.specific_energy, e + "/kg", ""},
+        {"s", UnitType::SpecificEntropy, units.specific_entropy, e + "/kg/K", ""},
         {"rho", UnitType::Density, units.density, "kg/m3", ""},
         {"v", UnitType::SpecificVolume, units.specific_volume, "m3/kg", ""},
-        {"u", UnitType::SpecificEnergy, units.specific_energy, "J/kg", ""},
+        {"u", UnitType::SpecificEnergy, units.specific_energy, e + "/kg", ""},
         {"Q", UnitType::Dimensionless, "", "-", ""},
         // Humid air (AirH2O): the humidity ratio in kg/kg and the relative humidity as a fraction, as EES gives them
         {"W", UnitType::Dimensionless, "", "kg/kg", ""},
         {"RH", UnitType::Dimensionless, "", "-", ""},
-        {"Twb", UnitType::Temperature, units.temperature, "deg C", "K"},
-        {"Tdp", UnitType::Temperature, units.temperature, "deg C", "K"},
+        {"Twb", UnitType::Temperature, units.temperature, tLabel, tDifference},
+        {"Tdp", UnitType::Temperature, units.temperature, tLabel, tDifference},
     };
-    return table;
 }
 
 /// The full state from the solved values (SI): two independent properties the provider takes (PropertyProvider::
@@ -229,15 +237,23 @@ json stateRecord(const State& state) {
     return out;
 }
 
-double solvedToSI(const std::string& key, double value) {
-    for (const CoolSolveUnit& u : coolsolveUnits())
-        if (u.key == key) return UnitConverter::toSI(value, u.type, u.unit);
+double solvedToSI(const std::string& key, double value, const UnitSystem& units, double molarMass) {
+    for (const CoolSolveUnit& u : coolsolveUnits(units)) {
+        if (u.key != key) continue;
+        // molar basis: back per kg
+        if (units.molar() && (key == "h" || key == "s" || key == "u" || key == "v" || key == "rho")) {
+            if (!(molarMass > 0.0))
+                throw DiagramError("The model is on a molar basis and the chart fluid has no molar mass.");
+            value = key == "rho" ? value * molarMass : value / molarMass;
+        }
+        return UnitConverter::toSI(value, u.type, u.unit);
+    }
     throw DiagramError("'" + key + "' is not a quantity of a fluid state.");
 }
 
-json coolsolveUnitSystem() {
+json coolsolveUnitSystem(const UnitSystem& unitSystem) {
     json units = json::object();
-    for (const CoolSolveUnit& u : coolsolveUnits()) {
+    for (const CoolSolveUnit& u : coolsolveUnits(unitSystem)) {
         // display = SI * scale + offset, from CoolSolve's own conversions
         const double offset = u.type == UnitType::Dimensionless ? 0.0 : UnitConverter::fromSI(0.0, u.type, u.unit);
         const double scale = UnitConverter::scaleFromSI(u.type, u.unit);
@@ -253,7 +269,8 @@ json coolsolveUnitSystem() {
 // ---------------------------------------------------------------------------
 
 std::vector<ResolvedCycle> resolveCycles(const json& definitions, const SolutionValues* solution, PropertyProvider& fluid,
-                                         const coolplot::DiagramType& diagram, std::vector<std::string>& warnings) {
+                                         const coolplot::DiagramType& diagram, std::vector<std::string>& warnings,
+                                         const UnitSystem& units, double molarMass) {
     std::vector<ResolvedCycle> resolved;
     if (definitions.is_null()) return resolved;
     if (!definitions.is_array()) throw DiagramError("The cycles of a diagram are a list of cycle definitions.");
@@ -370,7 +387,7 @@ std::vector<ResolvedCycle> resolveCycles(const json& definitions, const Solution
                         stateProblem = "the variable '" + var + "' has no value in the last solve.";
                         break;
                     }
-                    given[key] = solvedToSI(key, found->second);
+                    given[key] = solvedToSI(key, found->second, units, molarMass);
                 }
                 if (stateProblem.empty() && given.size() < 2)
                     stateProblem = "state " + std::to_string(number) + " needs two properties, it has " + std::to_string(given.size()) + ".";

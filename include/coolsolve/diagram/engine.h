@@ -156,6 +156,7 @@ struct SceneRequest {
     std::optional<std::pair<double, double>> figureSizePt;  ///< the whole figure; default: settings.page
     json previousLabels;                     ///< null, or the "labels" of the previous response
     const SolutionValues* solution = nullptr;  ///< the session's last solve, null without one
+    UnitSystem units;                        ///< the units of the model of `solution` ($UnitSystem; the default ones)
 };
 
 /**
@@ -227,7 +228,8 @@ SceneRequest definitionRequest(const json& definition);
  *         file cannot be written or no font is found for a PDF
  */
 std::vector<std::string> writeDiagramFile(const json& document, const std::string& name, const SolutionValues& solution,
-                                          const std::string& backend, const std::string& path);
+                                          const std::string& backend, const std::string& path,
+                                          const UnitSystem& units = UnitSystem{});
 
 /// The most diagrams the LaTeX report includes (the loop of latex_report.cpp).
 constexpr size_t REPORT_DIAGRAMS = 20;
@@ -247,7 +249,8 @@ std::string reportDiagramFile(size_t index);
  * @return (file name, PDF) pairs
  */
 std::vector<std::pair<std::string, std::string>> reportDiagrams(const json& document, const SolutionValues* solution,
-                                                                const std::string& backend, std::vector<std::string>& warnings);
+                                                                const std::string& backend, std::vector<std::string>& warnings,
+                                                                const UnitSystem& units = UnitSystem{});
 
 /**
  * @brief The full state at a point of a chart (POST /api/v1/diagram/state, the hover of the Diagrams tab).
@@ -270,7 +273,7 @@ json stateAt(const ChartFluid& fluid, const std::string& diagram, double x_SI, d
  *        of the model (`model_units`), region presets, themes, label modes and the versions.
  *
  * `model_units` is the unit system of the model, in which the GUI draws every chart: {"record": the custom unit record
- * to put in a spec's "units" (coolsolveUnitSystem(): CoolSolve's fixed units today), "units": its unit table {key:
+ * to put in a spec's "units" (coolsolveUnitSystem(units): the units of the session's model), "units": its unit table {key:
  * [label, scale, offset(, difference)]} for every quantity of the charts}.
  *
  * `fluid_kinds` maps "Real", "Mixture", "Incompressible", "IdealGas" and "HumidAir" to {"diagram_types": names
@@ -281,7 +284,7 @@ json stateAt(const ChartFluid& fluid, const std::string& diagram, double x_SI, d
  * "chart_kind": "fluid" or "humid_air"}; humid air adds "total_pressure" (the default, Pa), "total_pressure_range" and
  * "temperature_range" (those of HAPropsSI, Pa and K).
  */
-json options();
+json options(const UnitSystem& units = UnitSystem{});
 
 /// An empty diagram definitions document (§3.4).
 json emptyDefinitions();

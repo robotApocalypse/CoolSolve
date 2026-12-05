@@ -253,8 +253,9 @@ in J). The model is solved in SI Mass Deg kPa C J (docs/language_reference.md, $
 - A word that is none of these settings is named in the same warning
   (`'furlong' is not a unit setting CoolSolve knows`); it is not an error.
 - A directive in a comment or in a removed `$IF` branch is not read.
-- The thermodynamic diagrams read the solution in the default units: `coolsolve --diagram` refuses a
-  model in other units.
+- The thermodynamic diagrams read the solution in the units of the model (on a molar basis, through the
+  molar mass of the chart fluid), and the Diagrams tab draws its charts in them; humid-air charts take no
+  molar values.
 
 **For a whole folder**, the `unitSystem` key of `coolsolve.conf` gives the units of the models
 that have no directive (and those a directive starts from):
@@ -976,7 +977,7 @@ first (`CALL psychprops(AirH2O, T=T_1, P=P_1, R=RH_1 : ...)`, with or without qu
 `R` and `W` cannot both be inputs (CoolProp). The positional form `CALL psychprops(T_1, P_1, R_1 : ...)` (`T`, `P`, `R`
 in this order) is still accepted. A missing `P`, an unknown name (`X=`, `U=`), a name given twice, a number of inputs
 other than three, a substance other than AirH2O or an input without its name is a parse error naming the input.
-Inputs are in CoolSolve's fixed units (°C, Pa, J/kg).
+Inputs are in the units of the model (°C, Pa, J/kg by default; humid air has no molar basis).
 
 **Outputs**, in this order: temperature `T` (°C), specific volume `v` (m³/kg of dry air), enthalpy `h` (J/kg of dry air),
 entropy `s` (J/kg-K of dry air), internal energy `u` (= h − P·v, J/kg of dry air), humidity ratio `w`, relative humidity

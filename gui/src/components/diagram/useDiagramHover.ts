@@ -15,6 +15,7 @@ import type { MouseEvent as ReactMouseEvent, RefObject } from 'react';
 import { api } from '../../api/client';
 import type { DiagramOptionsResponse, DiagramPointState, DiagramSceneInput, DiagramSceneResponse } from '../../api/types';
 import { formatValue, loadDiagramOptions, modelUnitTable, symbolOf, toDisplay, type UnitTable } from './options';
+import { useModelStore } from '../../stores/modelStore';
 import { clientToSvg, displayToSI, inPlot, readPlotFrame, svgToDisplay, type PlotFrame } from './svgCoords';
 
 /** Wait this long after the pointer stops before asking for the state under it */
@@ -73,11 +74,13 @@ export function useDiagramHover(drawn: DrawnScene | null, canvasRef: RefObject<H
   const seqRef = useRef(0);
   const draggingRef = useRef(false);
 
+  // hover units follow the last solve
+  const lastResult = useModelStore((s) => s.lastResult);
   useEffect(() => {
     let cancelled = false;
-    loadDiagramOptions().then((o) => { if (!cancelled) setOptions(o); }).catch(() => {});
+    loadDiagramOptions(lastResult ?? null).then((o) => { if (!cancelled) setOptions(o); }).catch(() => {});
     return () => { cancelled = true; };
-  }, []);
+  }, [lastResult]);
 
   const units = useMemo(() => (options ? modelUnitTable(options) : {}), [options]);
 

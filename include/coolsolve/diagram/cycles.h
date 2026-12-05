@@ -11,6 +11,7 @@
 
 #include "coolsolve/diagram/fluid.h"
 #include "coolsolve/ir.h"  // CaseInsensitiveLess
+#include "coolsolve/units.h"
 
 #include <coolplot/core.h>
 
@@ -59,13 +60,14 @@ std::vector<std::vector<State>> cyclePaths(PropertyProvider& fluid, const std::m
 /// The values of a state as a JSON record, without the values that are not finite.
 json stateRecord(const State& state);
 
-/// A value of the model (CoolSolve's units, units.h) of quantity `key` in SI units. @throws DiagramError
-double solvedToSI(const std::string& key, double value);
+/// A value of the model, in its `units`, of quantity `key`, in SI. On a molar basis `molarMass` [kg/kmol] is that
+/// of the chart fluid. @throws DiagramError
+double solvedToSI(const std::string& key, double value, const UnitSystem& units = UnitSystem{}, double molarMass = 0.0);
 
-/// CoolSolve's fixed units as a custom unit record of coolplot-core: {"name": "coolsolve", "units": {key: [label,
+/// The units of a model as a custom unit record of coolplot-core: {"name": "coolsolve", "units": {key: [label,
 /// scale, offset(, difference)]}} for every quantity of a fluid chart and of a chart of humid air (W in kg/kg, RH as a
-/// fraction, Twb and Tdp in °C; Thx is shown as T).
-json coolsolveUnitSystem();
+/// fraction, Twb and Tdp in the temperature unit; Thx is shown as T), in `units`; per kg on either basis.
+json coolsolveUnitSystem(const UnitSystem& units = UnitSystem{});
 
 /**
  * @brief A cycle of a diagram definition resolved against the solved model: the CoolPlot cycle record of the spec
@@ -96,8 +98,10 @@ struct ResolvedCycle {
  * @throws DiagramError for definitions that are not a list of objects, two cycles of the same name, an unknown
  *         path kind or a bad `steps`
  */
+/// `units` and `molarMass`: as for solvedToSI.
 std::vector<ResolvedCycle> resolveCycles(const json& definitions, const SolutionValues* solution, PropertyProvider& fluid,
-                                         const coolplot::DiagramType& diagram, std::vector<std::string>& warnings);
+                                         const coolplot::DiagramType& diagram, std::vector<std::string>& warnings,
+                                         const UnitSystem& units = UnitSystem{}, double molarMass = 0.0);
 
 }  // namespace diagram
 }  // namespace coolsolve

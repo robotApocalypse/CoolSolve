@@ -269,7 +269,7 @@ server finds (§5, phase 4); without any, the route answers 500 and SVG still wo
 **`GET /api/v1/diagram/options`** — what the GUI offers: diagram types (name, short title
 from the axis symbols as the chart writes them, vertical first, `p-h`, `T-s`, `p-ρ`, and
 `psychrometric`, `Mollier h-x`; axes, families with their default count), the units of the
-model (`model_units`: `record`, the custom unit record of CoolSolve's units that goes into a
+model (`model_units`: `record`, the custom unit record of the model's units ($UnitSystem) that goes into a
 spec's `units`, and `units`, its unit table; every chart of the GUI is in these units, D7),
 region presets (`DEF`, `ACHP`, `ORC`), themes, label modes,
 the coolplot-core version and CoolPlot commit, the fluid types drawn and, per type,
@@ -771,7 +771,7 @@ of humid air under the cursor 0.7 to 0.85 ms over HTTP.
 | D4 | nlohmann/json | Settled: CoolSolve uses 3.12.0, the vendored version of coolplot-core (`5993f9d`). An upstream option to use the caller's `nlohmann_json` target is still worth asking for. |
 | D5 | A TypeScript test runner | Not now: the interaction layer maps coordinates only; the GUI is tested in headless Chromium as `tests/test_gui_shortcuts.py` does. |
 | D6 | Grouping of states | Automatic (§4.2), and arrays. The state editor that corrected and named the states (phase 2) was removed on 2026-11-13 at the maintainer's request (the tab was too complex). |
-| D7 | Units of the Diagrams tab | The unit system of the model, always (2026-11-13, at the maintainer's request; before: a selector, `engineering` by default): today CoolSolve's fixed units (°C, Pa, J/kg), the custom unit record `model_units.record` of the options; a later unit system per model takes its place. A definition saved in other units is drawn in the model's. |
+| D7 | Units of the Diagrams tab | The unit system of the model, always (2026-11-13, at the maintainer's request; before: a selector, `engineering` by default): those of its `$UnitSystem` (°C, Pa, J/kg by default; the specific properties per kg on a molar basis too), the custom unit record `model_units.record` of the options. The cycles read the solution in the same units (per kmol through the molar mass of the chart fluid). A definition saved in other units is drawn in the model's. |
 | D8 | Default look of the lines (2026-11-13, after the first charts: the isolines of CoolPlot's themes, 0.75 pt and opaque, competed with the saturation curve, 1.5 pt, and the cycles, 2 pt) | The tab's own look (*Theme: as the GUI*, the default) carries CoolPlot `style_overrides` drawing every family of lines at 0.5 pt and 55 % opacity; choosing one of CoolPlot's themes by name removes them, so that theme keeps its own, thicker lines (a separate *Line weight* control was removed on 2026-11-13 to keep the tab simple). Compared on p-h and T-s charts of a solved R134a cycle, light and dark themes, against 0.4 pt at 45 % (the lines of constant quality fade out). A spec field of CoolPlot, so an exported spec draws the same; the report's print theme takes it too. |
 
 Settled in the first revision: compose and layout are in C++ (coolplot-core); the

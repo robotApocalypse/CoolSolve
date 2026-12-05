@@ -1,6 +1,6 @@
 /**
- * options.ts — what the server draws (`GET /api/v1/diagram/options`), loaded once and shared by the
- * Diagrams tab and every DiagramView, and the display units of the charts: the model's (for the hover and
+ * options.ts — what the server draws (`GET /api/v1/diagram/options`), reloaded after each solve and shared by
+ * the Diagrams tab and every DiagramView, and the display units of the charts: the model's (for the hover and
  * the range fields).
  */
 
@@ -8,9 +8,15 @@ import { api } from '../../api/client';
 import type { DiagramAxisUnit, DiagramOptionsResponse } from '../../api/types';
 
 let cached: Promise<DiagramOptionsResponse> | null = null;
+let cachedFor: unknown = undefined;
 
-/** The diagram options; a failed load is tried again at the next call. */
-export function loadDiagramOptions(): Promise<DiagramOptionsResponse> {
+/**
+ * The diagram options; a failed load is tried again at the next call. A new `solve` result reloads them
+ * (the model's units may have changed); callers passing the same result share one load.
+ */
+export function loadDiagramOptions(solve: unknown = null): Promise<DiagramOptionsResponse> {
+  if (cached && solve !== cachedFor) cached = null;
+  cachedFor = solve;
   if (!cached) {
     cached = api.getDiagramOptions().catch((err: unknown) => {
       cached = null;

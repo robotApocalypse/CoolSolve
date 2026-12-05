@@ -11,6 +11,9 @@
 #include "coolsolve/diagram/humid_air.h"
 #include "coolsolve/diagram/ideal_gas.h"
 #include "coolsolve/diagram/references.h"
+#include "coolsolve/fluids.h"
+#include "coolsolve/ideal_gas.h"
+#include "AbstractState.h"
 
 #include "CoolProp/Configuration.h"
 #include "CoolProp/CoolProp.h"
@@ -641,6 +644,22 @@ struct ComposedChart {
  * for the plot area of an empty scene, then again if drawing it changes the area by more than 2 % (Chart.draw); only
  * the labels change, nothing is recalculated.
  */
+/// The molar mass [kg/kmol] of a chart's fluid; 0 if it has none (humid air, incompressibles).
+double chartMolarMass(const ChartFluid& fluid) {
+    if (fluid.isHumidAir() || fluid.backend.find("INCOMP") != std::string::npos) return 0.0;
+    try {
+        if (fluid.isIdealGas()) {
+            const auto registered = FluidRegistry::getFluid(fluid.idealGas);
+            return registered ? idealGasMolarMass(registered->getCoolPropName()) * 1000.0 : 0.0;
+        }
+        std::unique_ptr<CoolProp::AbstractState> state(CoolProp::AbstractState::factory("HEOS", fluid.components));
+        if (fluid.fractions.size() > 1) state->set_mole_fractions(fluid.fractions);
+        return state->molar_mass() * 1000.0;
+    } catch (const std::exception&) {
+        return 0.0;
+    }
+}
+
 ComposedChart composeChart(const SceneRequest& request, bool pdf) {
     const auto start = std::chrono::steady_clock::now();
     ComposedChart out;
@@ -678,8 +697,10 @@ ComposedChart composeChart(const SceneRequest& request, bool pdf) {
         out.specRecord["limits"] = {{"T_min", domain.tp_box[0]}, {"T_max", domain.tp_box[1]}, {"p_min", domain.tp_box[2]},
                                     {"p_max", domain.tp_box[3]}};
     const std::vector<PlannedCurve> curves = engine.curves(chart, domain, plan(chart.spec, domain), out.curveDiagnostics, out.warnings);
+    // to read per-kmol values (molar basis)
+    const double molarMass = request.units.molar() ? chartMolarMass(fluid) : 0.0;
     out.cycles = engine.withFluid(fluid, [&](PropertyProvider& model) {
-        return resolveCycles(request.cycles, request.solution, model, chart.spec.diagram, out.warnings);
+        return resolveCycles(request.cycles, request.solution, model, chart.spec.diagram, out.warnings, request.units, molarMass);
     });
     out.specRecord["cycles"] = json::array();
     for (const ResolvedCycle& cycle : out.cycles) out.specRecord["cycles"].push_back(cycle.spec);
@@ -821,11 +842,12 @@ SceneRequest definitionRequest(const json& definition) {
 }
 
 std::vector<std::string> writeDiagramFile(const json& document, const std::string& name, const SolutionValues& solution,
-                                          const std::string& backend, const std::string& path) {
+                                          const std::string& backend, const std::string& path, const UnitSystem& units) {
     const std::string format = chartFormat(path);
     SceneRequest request = definitionRequest(findDefinition(document, name));
     request.backend = backend.empty() ? "HEOS" : backend;
     request.solution = &solution;
+    request.units = units;
     std::vector<std::string> warnings;
     const std::string file = chartFile(request, format, &warnings);
     std::ofstream out(path, std::ios::binary);
@@ -839,7 +861,8 @@ std::string reportDiagramFile(size_t index) {
 }
 
 std::vector<std::pair<std::string, std::string>> reportDiagrams(const json& document, const SolutionValues* solution,
-                                                                const std::string& backend, std::vector<std::string>& warnings) {
+                                                                const std::string& backend, std::vector<std::string>& warnings,
+                                                                const UnitSystem& units) {
     std::vector<std::pair<std::string, std::string>> files;
     if (!document.is_object() || !document.contains("diagrams") || !document.at("diagrams").is_array()) return files;
     const json& diagrams = document.at("diagrams");
@@ -848,6 +871,7 @@ std::vector<std::pair<std::string, std::string>> reportDiagrams(const json& docu
         try {
             SceneRequest request = definitionRequest(diagrams[i]);
             request.backend = backend.empty() ? "HEOS" : backend;
+            request.units = units;
             request.solution = solution;
             if (!request.spec.is_object()) request.spec = json::object();
             if (!request.spec["settings"].is_object()) request.spec["settings"] = json::object();
@@ -963,7 +987,7 @@ json fluidKinds() {
 
 }  // namespace
 
-json options() {
+json options(const UnitSystem& units) {
     json types = json::array();
     std::vector<std::string> offered = fluidDiagramTypes();
     offered.insert(offered.end(), humidAirDiagramTypes().begin(), humidAirDiagramTypes().end());
@@ -987,7 +1011,7 @@ json options() {
                          {"y_log", type.y_log()},
                          {"families", families}});
     }
-    const json modelUnits = coolsolveUnitSystem();
+    const json modelUnits = coolsolveUnitSystem(units);
     json regions = json::array();
     for (const std::string& name : tpLimitsPresetNames()) regions.push_back({{"name", name}, {"limits", tpLimitsPreset(name).toJson()}});
     return {{"diagram_types", types},

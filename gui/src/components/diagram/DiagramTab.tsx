@@ -69,9 +69,10 @@ export default function DiagramTab() {
   // Edits of the definitions go to the session
   useEffect(() => watchDiagramEdits(), []);
 
+  // Reload the options after each solve (the model's units may change)
   useEffect(() => {
     let cancelled = false;
-    loadDiagramOptions()
+    loadDiagramOptions(lastResult ?? null)
       .then((res) => {
         if (cancelled) return;
         setOptions(res);
@@ -79,7 +80,7 @@ export default function DiagramTab() {
       })
       .catch((err: unknown) => { if (!cancelled) setOptionsError(toErrMsg(err)); });
     return () => { cancelled = true; };
-  }, [optionsAttempt]);
+  }, [optionsAttempt, lastResult]);
 
   // The fluids, and those of the model (known after a solve)
   useEffect(() => {

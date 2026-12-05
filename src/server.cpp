@@ -153,6 +153,7 @@ struct SessionSnapshot {
     bool hasResult = false;
     SolveResult lastResult;
     CoolSolveRunner::PipelineTiming lastTiming;
+    UnitSystem lastUnits;
     std::vector<InferredVariable> inferredVariables;
     std::map<std::string, std::string> lookupTableCSVs;  // name → CSV content
     std::map<std::string, std::string> projectFiles;
@@ -199,6 +200,7 @@ struct Session {
     std::mutex resultMutex;
     SolveResult lastResult;
     CoolSolveRunner::PipelineTiming lastTiming;
+    UnitSystem lastUnits;   // units of lastResult's model
     DiagnosticCollector lastDiagnostics;
     bool hasResult = false;
     
@@ -263,6 +265,7 @@ struct Session {
             if (hasResult) {
                 snap->lastResult = lastResult;
                 snap->lastTiming = lastTiming;
+                snap->lastUnits = lastUnits;
             }
         }
         previousState = std::move(snap);
@@ -296,9 +299,11 @@ struct Session {
             if (previousState->hasResult) {
                 lastResult = previousState->lastResult;
                 lastTiming = previousState->lastTiming;
+                lastUnits = previousState->lastUnits;
             } else {
                 lastResult = SolveResult{};
                 lastTiming = CoolSolveRunner::PipelineTiming{};
+                lastUnits = UnitSystem{};
             }
         }
         previousState.reset();
@@ -1680,6 +1685,7 @@ int startServer(const ServerOptions& options) {
                             std::lock_guard<std::mutex> lock(session.resultMutex);
                             session.lastResult = runner.getSolveResult();
                             session.lastTiming = runner.getTiming();
+                            session.lastUnits = runner.getSolverOptions().coolpropConfig.units;
                             session.lastDiagnostics = runner.getDiagnostics();
                             session.hasResult = true;
                         }
@@ -1713,6 +1719,7 @@ int startServer(const ServerOptions& options) {
                         std::lock_guard<std::mutex> lock(session.resultMutex);
                         session.lastResult = runner.getSolveResult();
                         session.lastTiming = runner.getTiming();
+                        session.lastUnits = runner.getSolverOptions().coolpropConfig.units;
                         session.lastDiagnostics = runner.getDiagnostics();
                         session.hasResult = true;
                     }
@@ -2827,7 +2834,7 @@ int startServer(const ServerOptions& options) {
     };
 
     // A chart request of the body of /diagram/scene or /diagram/export; `solution` must outlive it
-    auto diagramRequest = [](const json& body, const Session& session, const std::optional<diagram::SolutionValues>& solution) {
+    auto diagramRequest = [](const json& body, Session& session, const std::optional<diagram::SolutionValues>& solution) {
         if (!body.is_object() || !body.contains("fluid") || !body.at("fluid").is_string())
             throw diagram::DiagramError("A chart request needs the name of its fluid (\"fluid\").");
         diagram::SceneRequest request;
@@ -2845,6 +2852,10 @@ int startServer(const ServerOptions& options) {
             request.figureSizePt = std::make_pair(size.at(0).get<double>(), size.at(1).get<double>());
         }
         if (solution) request.solution = &*solution;
+        {
+            std::lock_guard<std::mutex> lock(session.resultMutex);
+            request.units = session.lastUnits;
+        }
         return request;
     };
 
@@ -2891,9 +2902,16 @@ int startServer(const ServerOptions& options) {
         }
     });
 
-    svr.Get("/api/v1/diagram/options", [&](const httplib::Request&, httplib::Response& res) {
+    svr.Get("/api/v1/diagram/options", [&](const httplib::Request& req, httplib::Response& res) {
         try {
-            res.set_content(diagram::options().dump(), "application/json");
+            // charts use the units of the session's last solve
+            UnitSystem units;
+            {
+                auto sessionPtr = getSession(req, res);
+                std::lock_guard<std::mutex> lock(sessionPtr->resultMutex);
+                units = sessionPtr->lastUnits;
+            }
+            res.set_content(diagram::options(units).dump(), "application/json");
         } catch (const std::exception& e) {
             diagramError(res, 500, std::string("Server error: ") + e.what());
         }
@@ -3681,8 +3699,13 @@ int startServer(const ServerOptions& options) {
                 const std::optional<diagram::SolutionValues> solution = lastSolution(session);
                 std::vector<std::string> warnings;
                 try {
+                    UnitSystem units;
+                    {
+                        std::lock_guard<std::mutex> lock(session.resultMutex);
+                        units = session.lastUnits;
+                    }
                     const auto figures = diagram::reportDiagrams(json::parse(definitions), solution ? &*solution : nullptr,
-                                                                 sessionCoolPropBackend(session), warnings);
+                                                                 sessionCoolPropBackend(session), warnings, units);
                     for (const auto& [name, pdf] : figures) writeStringToFile((buildDir / name).string(), pdf);
                 } catch (const std::exception& e) {
                     warnings.push_back(e.what());

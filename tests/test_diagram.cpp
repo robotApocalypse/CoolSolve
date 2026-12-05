@@ -2048,3 +2048,63 @@ TEST_CASE("Diagram of a GERG-2008 natural gas: the chart takes the mixture's own
         CHECK(std::string(e.what()).size() > 10);
     }
 }
+
+// ---------------------------------------------------------------------------
+// The units of the model ($UnitSystem): a cycle is read in the units of the model it was solved in
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// The states of the response of a chart of water with one cycle of two states (p, h) of the values `solution`,
+/// read in `units`.
+json waterCycleStates(const SolutionValues& solution, const UnitSystem& units) {
+    SceneRequest request;
+    request.fluid = "Water";
+    request.spec = defaultSpec("Ts");
+    request.figureSizePt = std::make_pair(600.0, 420.0);
+    json states = json::array();
+    for (int i = 1; i <= 2; ++i)
+        states.push_back({{"number", i}, {"vars", {{"p", "P_" + std::to_string(i)}, {"h", "h_" + std::to_string(i)}}}});
+    request.cycles = {{{"name", "Cycle"}, {"states", states}}};
+    request.solution = &solution;
+    request.units = units;
+    const json response = scene(request);
+    CHECK(response.at("diagnostics").at("warnings").empty());
+    return response.at("states");
+}
+
+}  // namespace
+
+TEST_CASE("Diagram units: the solution is read in the units of its model", "[diagram][unitsystem]") {
+    const double p1 = 1e5, p2 = 2e6;   // Pa
+    const double h1 = CoolProp::PropsSI("H", "T", 400.0, "P", p1, "Water");   // J/kg
+    const double h2 = CoolProp::PropsSI("H", "T", 600.0, "P", p2, "Water");
+    const double m = CoolProp::PropsSI("M", "T", 300.0, "P", 1e5, "Water") * 1000;   // kg/kmol
+
+    const json base = waterCycleStates({{"P_1", p1}, {"h_1", h1}, {"P_2", p2}, {"h_2", h2}}, UnitSystem{});
+    REQUIRE(base.size() == 2);
+
+    UnitSystem kPaKJ;
+    applyUnitSettings("kPa K kJ", kPaKJ);
+    const json scaled = waterCycleStates({{"P_1", p1 / 1e3}, {"h_1", h1 / 1e3}, {"P_2", p2 / 1e3}, {"h_2", h2 / 1e3}}, kPaKJ);
+
+    UnitSystem molar;
+    applyUnitSettings("Molar bar K kJ", molar);
+    const json perKmol = waterCycleStates({{"P_1", p1 / 1e5}, {"h_1", h1 / 1e3 * m}, {"P_2", p2 / 1e5}, {"h_2", h2 / 1e3 * m}}, molar);
+
+    for (const json* other : {&scaled, &perKmol}) {
+        REQUIRE(other->size() == base.size());
+        for (size_t i = 0; i < base.size(); ++i)
+            for (const char* key : {"T", "p", "h", "s"})
+                CHECK_THAT(other->at(i).at("values_SI").at(key).get<double>(),
+                           WithinRel(base.at(i).at("values_SI").at(key).get<double>(), 1e-9));
+    }
+    CHECK_THAT(base.at(0).at("values_SI").at("T").get<double>(), WithinRel(400.0, 1e-6));   // SI (K) in the response
+
+    // the units of the options follow the model: T in K, p in kPa, h in kJ/kg
+    const json units = options(kPaKJ).at("model_units").at("record").at("units");
+    CHECK(units.at("T").at(0) == "K");
+    CHECK(units.at("p").at(0) == "kPa");
+    CHECK(units.at("h").at(0) == "kJ/kg");
+    CHECK(options().at("model_units").at("record").at("units").at("T").at(0) == "deg C");   // the default ones
+}

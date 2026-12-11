@@ -1,5 +1,11 @@
 # CoolSolve units patches
 
+> **About this fork.** This is a modified version of [CoolSolve](https://github.com/CoolProp/CoolSolve)
+> by Sylvain Quoilin (ISES Research Group, Université de Liège), part of the
+> [CoolProp](https://github.com/CoolProp/CoolProp) project, released under the MIT License (see LICENSE).
+> The `unitsystem` branch adds selectable units via `$UnitSystem` (K/kPa/kJ, Molar, Rad), unit labels,
+> diagrams in the model's units, and a units fix for `intenergy`. Changes by Kiowa Wells, written with
+> help from Claude (Anthropic). All credit for CoolSolve itself goes to its original authors.
 `coolsolve-units.mbox` holds five commits on top of CoolSolve commit
 `c8c3fb1` (CoolProp/CoolSolve). Apply it to a fork with the steps below.
 
